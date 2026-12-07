@@ -98,11 +98,14 @@ export const BillingProjection: React.FC<BillingProjectionProps> = ({ charges, s
 
     // Cobranças já emitidas. (O que já foi emitido por assinatura/mês é
     // descontado dentro de projectSubscriptions, para não contar duas vezes.)
+    // A paga cai no mês em que o dinheiro entrou; a que falta pagar, no
+    // vencimento. Boleto de dezembro pago em novembro é recebimento de novembro.
     for (const r of charges) {
       if (!r.dueDate) continue;
-      const mk = r.dueDate.slice(0, 7);
+      const pago = (r.status as string) === 'Pago';
+      const mk = ((pago && r.paymentDate) || r.dueDate).slice(0, 7);
       if (mk < first || mk > last) continue;
-      const field: keyof Cell = (r.status as string) === 'Pago'
+      const field: keyof Cell = pago
         ? 'recebido'
         : (r.dueDate <= today ? 'aberto' : 'previsto');
       for (const s of splitCharge(r)) bump(s.pid, mk, field, s.amount, r.companyId || '');
@@ -230,7 +233,7 @@ export const BillingProjection: React.FC<BillingProjectionProps> = ({ charges, s
             >
               {showMatrix ? 'Ocultar detalhe por produto' : 'Detalhar por produto'}
             </button>
-            <span className="text-xs text-gray-400">Valores por data de vencimento. Clique num produto para ver os clientes.</span>
+            <span className="text-xs text-gray-400">Pagas no mês em que o dinheiro entrou; as demais, no vencimento. Clique num produto para ver os clientes.</span>
           </div>
 
           {/* Gráfico */}

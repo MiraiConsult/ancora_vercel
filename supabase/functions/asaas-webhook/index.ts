@@ -139,7 +139,11 @@ Deno.serve(async (req: Request) => {
         case 'PAYMENT_RECEIVED':
           update = {
             status: 'Pago',
-            paymentDate: payment.paymentDate || payment.confirmedDate || new Date().toISOString().slice(0, 10),
+            // Mesma regra do sync (_shared/cobrancaAsaas.ts): vale o dia em que
+            // o dinheiro cai na conta. Sem isso a baixa entrava com a data do
+            // pagamento e o sync da hora seguinte a trocava pela de crédito.
+            paymentDate: payment.creditDate || payment.estimatedCreditDate
+              || payment.paymentDate || payment.confirmedDate || new Date().toISOString().slice(0, 10),
           };
           break;
         case 'PAYMENT_OVERDUE':

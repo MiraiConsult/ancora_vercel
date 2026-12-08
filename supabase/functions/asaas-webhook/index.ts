@@ -95,12 +95,11 @@ async function importarCobranca(admin: any, p: any) {
 
 Deno.serve(async (req: Request) => {
   try {
-    // Validação opcional por token (recomendado)
-    if (WEBHOOK_TOKEN) {
-      const token = req.headers.get('asaas-access-token');
-      if (token !== WEBHOOK_TOKEN) {
-        return new Response('unauthorized', { status: 401 });
-      }
+    // Sem o token configurado a função não atende ninguém. Antes, sem ele, a
+    // conferência era pulada e qualquer um podia dar baixa em cobrança.
+    const token = req.headers.get('asaas-access-token');
+    if (!WEBHOOK_TOKEN || token !== WEBHOOK_TOKEN) {
+      return new Response('unauthorized', { status: 401 });
     }
 
     const body = await req.json();
@@ -116,7 +115,8 @@ Deno.serve(async (req: Request) => {
     await admin.from('asaas_webhook_events').insert({
       event,
       payment_id: payment?.id ?? null,
-      subscription_id: payment?.subscription ?? null,
+      // Evento de assinatura traz o objeto em body.subscription, não no payment.
+      subscription_id: payment?.subscription ?? body?.subscription?.id ?? null,
       payload: body,
     });
 
@@ -145,7 +145,6 @@ Deno.serve(async (req: Request) => {
         case 'PAYMENT_OVERDUE':
           update = { status: 'Atrasado' };
           break;
-        case 'PAYMENT_DELETED':
         case 'PAYMENT_REFUNDED':
           update = { status: 'Pendente' };
           break;
@@ -153,8 +152,25 @@ Deno.serve(async (req: Request) => {
           update = null;
       }
 
-      if (update) {
+      if (event === 'PAYMENT_DELETED') {
+        // Cobrança apagada no Asaas não existe mais: o lançamento some junto.
+        // Antes ela voltava para "Pendente" e ficava inflando o faturamento e a
+        // inadimplência para sempre. Se for restaurada, o sync traz de volta.
+        await admin.from('financial_records').delete()
+          .eq('asaas_payment_id', payment.id).neq('status', 'Pago');
+      } else if (update) {
         await admin.from('financial_records').update(update).eq('asaas_payment_id', payment.id);
+      }
+    }
+
+    // ---- Assinaturas (eventos SUBSCRIPTION_*) ----
+    // Assinatura excluída no Asaas continuava ACTIVE aqui e seguia projetando receita.
+    const subscription = body?.subscription;
+    if (subscription?.id) {
+      if (event === 'SUBSCRIPTION_DELETED' || subscription.deleted) {
+        await admin.from('subscriptions').delete().eq('asaas_id', subscription.id);
+      } else if (event === 'SUBSCRIPTION_INACTIVATED' && subscription.status) {
+        await admin.from('subscriptions').update({ status: subscription.status }).eq('asaas_id', subscription.id);
       }
     }
 

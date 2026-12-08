@@ -1,17 +1,19 @@
 // Supabase Edge Function: asaas-transfer-approval
 //
 // Segunda chave da trava de saque. Com o "mecanismo de validação de saque"
-// ligado no painel do Asaas, TODA transferência criada via API fica retida: o
-// Asaas chama esta função ~5s depois e só executa se respondermos APPROVED.
-// Sem resposta em 3 tentativas, o Asaas cancela a transferência sozinho.
+// ligado no painel do Asaas, TODA saída de dinheiro pedida pela API fica
+// retida: o Asaas chama esta função ~5s depois e só executa se respondermos
+// APPROVED. Sem resposta em 3 tentativas, o Asaas cancela a operação sozinho.
 //
-// A regra é uma só: aprova apenas transferência que corresponde a uma intenção
-// que o próprio sistema registrou (mesmo id, mesmo valor, mesma chave, ainda
+// A regra é uma só: aprova apenas a operação que corresponde a uma intenção
+// que o próprio sistema registrou (mesmo id, mesmo valor, mesmo destino, ainda
 // não usada). Assim, uma chave de API vazada não consegue sacar nada — a
 // transferência até é criada no Asaas, mas morre aqui.
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const APPROVAL_TOKEN = Deno.env.get('ASAAS_TRANSFER_TOKEN') || '';
+// A conta Asaas é de uma empresa só: pedido de qualquer outra nunca libera saque.
+const ASAAS_TENANT_ID = Deno.env.get('ASAAS_TENANT_ID') || '';
 
 const digits = (s: unknown) => String(s ?? '').replace(/\D/g, '');
 
@@ -21,6 +23,15 @@ const reply = (status: 'APPROVED' | 'REFUSED', refuseReason?: string) =>
     { headers: { 'Content-Type': 'application/json' } },
   );
 
+// Cada tipo de saque chega num campo diferente do payload e corresponde a um
+// método registrado na intenção. O que não está neste mapa o sistema não emite
+// — recarga de celular, devolução de PIX — e por isso nunca é aprovado.
+const OPERACOES: Record<string, { campo: string; metodos: string[] }> = {
+  TRANSFER: { campo: 'transfer', metodos: ['PIX_KEY', 'TED'] },
+  BILL: { campo: 'bill', metodos: ['BOLETO'] },
+  PIX_QR_CODE: { campo: 'pixQrCode', metodos: ['PIX_QR'] },
+};
+
 Deno.serve(async (req: Request) => {
   const admin = createClient(
     Deno.env.get('SUPABASE_URL')!,
@@ -28,95 +39,143 @@ Deno.serve(async (req: Request) => {
   );
 
   try {
-    if (APPROVAL_TOKEN) {
-      const token = req.headers.get('asaas-access-token');
-      if (token !== APPROVAL_TOKEN) return new Response('unauthorized', { status: 401 });
+    // Sem o token configurado a função não atende ninguém. Antes, sem ele, a
+    // conferência era pulada e qualquer chamada chegava até a decisão.
+    const token = req.headers.get('asaas-access-token');
+    if (!APPROVAL_TOKEN || token !== APPROVAL_TOKEN) {
+      return new Response('unauthorized', { status: 401 });
     }
 
     const body = await req.json();
-    // O payload é o próprio objeto da transferência (mesmo shape da criação).
-    const transfer = body?.transfer ?? body;
-    const ref: string | undefined = transfer?.externalReference;
+    const tipo = String(body?.type || '').toUpperCase();
+    const spec = OPERACOES[tipo];
+    // Sem `type` o payload é o objeto da operação na raiz (formato antigo).
+    const op = (spec ? body?.[spec.campo] : null) ?? body?.transfer ?? body;
 
     // Auditoria antes de decidir: uma recusa precisa deixar rastro.
     await admin.from('asaas_webhook_events').insert({
       event: 'TRANSFER_APPROVAL_REQUEST',
-      payment_id: transfer?.id ?? null,
+      payment_id: op?.id ?? null,
       payload: body,
     });
 
-    // PIX copia-e-cola não passa por /transfers e o endpoint não aceita
-    // externalReference — a transação chega aqui sem referência nenhuma. Nesse
-    // caso a intenção é achada por valor + payload, entre as que ainda estão
-    // esperando e foram pedidas há poucos minutos. Continua valendo a regra:
-    // sem pedido registrado pelo sistema, nada é aprovado.
+    if (!ASAAS_TENANT_ID) {
+      return reply('REFUSED', 'Empresa da conta Asaas não configurada no sistema.');
+    }
+
+    // Tipo conhecido pelo Asaas mas que o sistema não emite: nada a conferir.
+    if (tipo && !spec) {
+      return reply('REFUSED', `Este sistema não emite operações do tipo ${tipo}.`);
+    }
+
+    // A intenção é achada pela referência que mandamos na criação. O PIX
+    // copia-e-cola não aceita externalReference, e o pagamento de conta leva o
+    // id do lançamento — por isso os dois caminhos alternativos abaixo.
+    // Em todos eles só vale pedido da empresa dona da conta Asaas.
     let intent: any = null;
+    const ref: string | undefined = op?.externalReference;
 
     if (ref) {
-      const { data } = await admin.from('payment_intents').select('*').eq('id', ref).maybeSingle();
+      const { data } = await admin.from('payment_intents').select('*')
+        .eq('id', ref).eq('tenant_id', ASAAS_TENANT_ID).maybeSingle();
       intent = data;
-    } else {
-      const qrPayload = String(transfer?.qrCode?.payload ?? transfer?.payload ?? '').trim();
-      const since = new Date(Date.now() - 15 * 60 * 1000).toISOString();
-      const { data } = await admin.from('payment_intents')
-        .select('*')
-        .eq('method', 'PIX_QR')
-        .eq('status', 'AWAITING_APPROVAL')
-        .gte('created_at', since)
-        .order('created_at', { ascending: false });
-      intent = (data || []).find((i: any) => {
-        const sameValue = Math.round(Number(i.value) * 100) === Math.round(Number(transfer?.value) * 100);
-        const wanted = String(i.destination?.payload || '').trim();
-        return sameValue && (!qrPayload || !wanted || qrPayload === wanted);
-      }) || null;
+      if (!intent) {
+        const { data: porLancamento } = await admin.from('payment_intents')
+          .select('*')
+          .eq('tenant_id', ASAAS_TENANT_ID)
+          .eq('record_id', ref)
+          .eq('status', 'AWAITING_APPROVAL')
+          .order('created_at', { ascending: false })
+          .limit(1);
+        intent = porLancamento?.[0] || null;
+      }
     }
 
     if (!intent) {
-      return reply('REFUSED', 'Nenhuma solicitação de pagamento corresponde a esta transferência.');
+      // Sem referência: casa por valor entre os pedidos do mesmo método que
+      // ainda esperam e foram feitos há poucos minutos. Continua valendo a
+      // regra — sem pedido registrado pelo sistema, nada é aprovado.
+      const desde = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+      let q = admin.from('payment_intents')
+        .select('*')
+        .eq('tenant_id', ASAAS_TENANT_ID)
+        .eq('status', 'AWAITING_APPROVAL')
+        .gte('created_at', desde)
+        .order('created_at', { ascending: false });
+      if (spec) q = q.in('method', spec.metodos);
+
+      const { data } = await q;
+      const qrPayload = String(op?.qrCode?.payload ?? op?.payload ?? '').trim();
+      intent = (data || []).find((i: any) => {
+        const mesmoValor = Math.round(Number(i.value) * 100) === Math.round(Number(op?.value) * 100);
+        const esperado = String(i.destination?.payload || '').trim();
+        return mesmoValor && (!qrPayload || !esperado || qrPayload === esperado);
+      }) || null;
+    }
+
+    if (!intent || intent.tenant_id !== ASAAS_TENANT_ID) {
+      return reply('REFUSED', 'Nenhuma solicitação de pagamento corresponde a esta operação.');
     }
     if (intent.status !== 'AWAITING_APPROVAL') {
       return reply('REFUSED', `Solicitação já processada (${intent.status}).`);
     }
 
+    const metodo = String(intent.method || 'PIX_KEY').toUpperCase();
+    // O tipo que o Asaas mandou tem que ser o mesmo que pedimos: sem isso, uma
+    // intenção de PIX poderia liberar um saque de outra natureza.
+    if (spec && !spec.metodos.includes(metodo)) {
+      return reply('REFUSED', 'Tipo de operação diferente do que foi pedido no sistema.');
+    }
+
     // Valor e destino têm que bater exatamente com o que foi pedido no sistema.
-    const sameValue = Math.round(Number(intent.value) * 100) === Math.round(Number(transfer?.value) * 100);
-    const method = String(intent.method || 'PIX_KEY').toUpperCase();
+    const mesmoValor = Math.round(Number(intent.value) * 100) === Math.round(Number(op?.value) * 100);
     const dest = intent.destination || {};
 
-    let sameDest = false;
-    let destWhy = 'Destino divergente do pedido.';
-    if (method === 'TED') {
+    let mesmoDestino = false;
+    let porque = 'Destino divergente do pedido.';
+    // Boleto é o único caso em que o valor pode subir sozinho (juros e multa
+    // entre o registro do pedido e o pagamento). Quando a linha digitável
+    // volta e confere, é ela que autoriza — o valor quem manda é o emissor.
+    let linhaConferida = false;
+
+    if (metodo === 'TED') {
       // Conta bancária: banco, agência, conta e documento do titular.
-      const ba = transfer?.bankAccount ?? {};
-      sameDest = digits(ba?.bank?.code ?? ba?.bankCode) === digits(dest.bankCode)
+      const ba = op?.bankAccount ?? {};
+      mesmoDestino = digits(ba?.bank?.code ?? ba?.bankCode) === digits(dest.bankCode)
         && digits(ba?.agency) === digits(dest.agency)
         && digits(ba?.account) === digits(dest.account)
         && digits(ba?.cpfCnpj) === digits(dest.cpfCnpj);
-      destWhy = 'Conta bancária de destino divergente do pedido.';
-    } else if (method === 'PIX_QR') {
-      const got = String(transfer?.qrCode?.payload ?? transfer?.payload ?? '').trim();
-      const wanted = String(dest.payload || '').trim();
+      porque = 'Conta bancária de destino divergente do pedido.';
+    } else if (metodo === 'PIX_QR') {
+      const veio = String(op?.qrCode?.payload ?? op?.payload ?? '').trim();
+      const esperado = String(dest.payload || '').trim();
       // Asaas nem sempre devolve o payload na validação; o casamento por valor
       // + janela de tempo já foi feito acima.
-      sameDest = !got || !wanted || got === wanted;
-      destWhy = 'Código PIX de destino divergente do pedido.';
+      mesmoDestino = !veio || !esperado || veio === esperado;
+      porque = 'Código PIX de destino divergente do pedido.';
+    } else if (metodo === 'BOLETO') {
+      const veio = digits(op?.identificationField);
+      const esperado = digits(dest.line);
+      mesmoDestino = !veio || !esperado || veio === esperado;
+      linhaConferida = !!veio && !!esperado && veio === esperado;
+      porque = 'Linha digitável divergente do pedido.';
     } else {
-      const key = transfer?.pixAddressKey ?? transfer?.bankAccount?.pixAddressKey ?? '';
-      const wanted = dest.pixKey ?? intent.pix_key;
-      sameDest = String(key).trim() === String(wanted || '').trim()
+      const chave = op?.pixAddressKey ?? op?.bankAccount?.pixAddressKey ?? '';
+      const esperado = dest.pixKey ?? intent.pix_key;
+      mesmoDestino = String(chave).trim() === String(esperado || '').trim()
         // CPF/CNPJ e telefone podem voltar formatados de outro jeito.
-        || (digits(key) !== '' && digits(key) === digits(wanted));
-      destWhy = 'Chave PIX de destino divergente do pedido.';
+        || (digits(chave) !== '' && digits(chave) === digits(esperado));
+      porque = 'Chave PIX de destino divergente do pedido.';
     }
 
-    if (!sameValue || !sameDest) {
-      const why = !sameValue
-        ? `Valor divergente (pedido ${intent.value}, recebido ${transfer?.value}).`
-        : destWhy;
+    if ((!mesmoValor && !linhaConferida) || !mesmoDestino) {
+      const motivo = !mesmoDestino
+        ? porque
+        : `Valor divergente (pedido ${intent.value}, recebido ${op?.value}).`;
       await admin.from('payment_intents')
-        .update({ status: 'REFUSED', refuse_reason: why, decided_at: new Date().toISOString() })
+        .update({ status: 'REFUSED', refuse_reason: motivo, decided_at: new Date().toISOString() })
         .eq('id', intent.id);
-      return reply('REFUSED', why);
+      return reply('REFUSED', motivo);
     }
 
     // Marca como aprovada na mesma condição que foi lida: se duas chamadas
@@ -125,7 +184,7 @@ Deno.serve(async (req: Request) => {
       .update({
         status: 'APPROVED',
         decided_at: new Date().toISOString(),
-        asaas_transfer_id: transfer?.id ?? intent.asaas_transfer_id,
+        asaas_transfer_id: op?.id ?? intent.asaas_transfer_id,
       })
       .eq('id', intent.id).eq('status', 'AWAITING_APPROVAL')
       .select('id');

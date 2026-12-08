@@ -1,0 +1,20 @@
+# Projeto Supabase do Ancóra. Usado pela publicação automática das funções
+# (.github/workflows/publicar-funcoes.yml).
+project_id = "ajdqvacuudavitiehopy"
+
+# Chamada pelo app, com o login do usuário.
+[functions.asaas-proxy]
+verify_jwt = true
+
+# Chamadas pelo Asaas ou pelo agendador: cada uma confere o próprio token.
+[functions.asaas-webhook]
+verify_jwt = false
+
+[functions.asaas-transfer-approval]
+verify_jwt = false
+
+[functions.asaas-sync]
+verify_jwt = false
+
+[functions.alerts-generate]
+verify_jwt = false

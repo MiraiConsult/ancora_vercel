@@ -1,7 +1,8 @@
 // Supabase Edge Function: asaas-proxy
 // Proxy seguro para a API do Asaas. Mantém a ASAAS_API_KEY fora do frontend.
 // O frontend chama via supabase.functions.invoke('asaas-proxy', { body: { action, ... } })
-// com o JWT do usuário — o tenant é respeitado via RLS.
+// com o JWT do usuário. Só atende a empresa dona da conta Asaas (ASAAS_TENANT_ID);
+// os dados da empresa passam pelo RLS, e os pedidos de pagamento pela chave de serviço.
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const ASAAS_BASE_URL = Deno.env.get('ASAAS_BASE_URL') || 'https://api.asaas.com/v3';
@@ -39,6 +40,29 @@ function formatDoc(d: string) {
   if (d.length === 11) return d.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, '$1.$2.$3-$4');
   if (d.length === 14) return d.replace(/(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})/, '$1.$2.$3/$4-$5');
   return d;
+}
+
+/**
+ * Chave PIX no formato que o Asaas exige: CPF, CNPJ e telefone só com dígitos,
+ * telefone com DDD e sem o 55 do país. Chave gravada com a máscara do cadastro
+ * — "63.481.382/0001-32" — é recusada na criação da transferência, e o
+ * pagamento morre com "chave inválida" sem explicação melhor.
+ * A chave aleatória (EVP) tem hífen de verdade e não pode ser tocada.
+ */
+function normalizePixKey(key: unknown, type?: unknown) {
+  const raw = String(key ?? '').trim();
+  const t = String(type ?? '').toUpperCase();
+  if (t === 'PHONE') {
+    const d = digits(raw);
+    return d.length > 11 && d.startsWith('55') ? d.slice(2) : d;
+  }
+  if (t === 'CPF' || t === 'CNPJ') return digits(raw);
+  if (t === 'EMAIL') return raw.toLowerCase();
+  if (t === 'EVP') return raw;
+  // Sem tipo declarado, só mexe no que é claramente documento mascarado.
+  const d = digits(raw);
+  if (!/[a-zA-Z@]/.test(raw) && (d.length === 11 || d.length === 14)) return d;
+  return raw;
 }
 
 // Aplica um rateio percentual sobre o valor da cobrança. O resto do
@@ -134,7 +158,7 @@ function payloadFromDestination(
   }
   return {
     value,
-    pixAddressKey: dest.pixKey,
+    pixAddressKey: normalizePixKey(dest.pixKey, dest.pixKeyType),
     pixAddressKeyType: dest.pixKeyType || undefined,
     description,
     externalReference,
@@ -160,24 +184,44 @@ Deno.serve(async (req: Request) => {
     const { data: { user }, error: userErr } = await supabase.auth.getUser();
     if (userErr || !user) throw new Error('Sessão inválida.');
 
-    // Guard: Asaas habilitado só para o tenant configurado.
-    const { data: profile } = await supabase.from('profiles').select('tenant_id, role').eq('id', user.id).single();
-    if (ASAAS_TENANT_ID && profile?.tenant_id !== ASAAS_TENANT_ID) {
+    // Guard: Asaas habilitado só para o tenant configurado. Sem o secret a
+    // função não atende ninguém — antes, sem ele, atendia qualquer empresa.
+    if (!ASAAS_TENANT_ID) throw new Error('ASAAS_TENANT_ID não configurado nas secrets da função.');
+
+    // Chave de serviço: perfil, configuração da empresa e pedidos de pagamento
+    // são lidos e gravados por aqui, nunca com o que o usuário consegue editar.
+    const admin = createClient(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
+    );
+
+    // A empresa precisa bater em dois lugares que o usuário não escreve: o
+    // app_metadata do token (só o servidor grava) e o perfil lido com a chave
+    // de serviço. Antes valia só o perfil lido com o token do próprio usuário,
+    // e bastava ele trocar o tenant_id da própria linha para passar.
+    const { data: profile } = await admin.from('profiles')
+      .select('tenant_id, role, permissions').eq('id', user.id).maybeSingle();
+    if (user.app_metadata?.tenant_id !== ASAAS_TENANT_ID || profile?.tenant_id !== ASAAS_TENANT_ID) {
       throw new Error('Asaas não está habilitado para esta empresa.');
     }
 
     // Aprovacao no sistema: quando ligada, o pagamento nao vai direto ao Asaas.
-    const { data: orgCfg } = await supabase.from('organization_settings')
-      .select('require_payment_approval').eq('id', profile?.tenant_id).maybeSingle();
+    const { data: orgCfg } = await admin.from('organization_settings')
+      .select('require_payment_approval').eq('id', ASAAS_TENANT_ID).maybeSingle();
     const requireApproval = !!orgCfg?.require_payment_approval;
     const isAdmin = profile?.role === 'admin';
+    // Mesma regra da tela: paga quem é administrador ou tem o módulo financeiro.
+    const podePagar = isAdmin || profile?.permissions?.finance === true;
+
+    /** Lançamento de outra empresa nunca vira pagamento na conta Asaas desta. */
+    const daEmpresa = (row: any) => !!row && row.tenant_id === ASAAS_TENANT_ID;
 
     const { action, ...params } = await req.json();
 
     // Garante que o cliente exista como customer no Asaas (cria se necessário).
     async function ensureCustomer(clientId: string) {
       const { data: client, error } = await supabase.from('clients').select('*').eq('id', clientId).single();
-      if (error || !client) throw new Error('Cliente não encontrado.');
+      if (error || !daEmpresa(client)) throw new Error('Cliente não encontrado.');
       if (client.asaas_customer_id) return { client, customerId: client.asaas_customer_id as string };
 
       const cpfCnpj = (client.cnpj || '').replace(/\D/g, '');
@@ -302,7 +346,9 @@ Deno.serve(async (req: Request) => {
           asaas_payment_id: p.id,
           asaas_invoice_url: p.invoiceUrl,
         }));
-        const { error: insErr } = await supabase.from('financial_records').insert(records);
+        // Upsert, e não insert: com o id igual ao do sync e do webhook, um deles
+        // pode gravar a mesma cobrança antes — e isso não é erro.
+        const { error: insErr } = await supabase.from('financial_records').upsert(records, { onConflict: 'id' });
         if (insErr) throw new Error('Cobrança criada no Asaas, mas falhou ao gravar o lançamento: ' + insErr.message);
 
         result = { payment, record: records[0], records };
@@ -647,9 +693,10 @@ Deno.serve(async (req: Request) => {
        * method: PIX_KEY (padrão, mantém o comportamento antigo) | PIX_QR | TED
        */
       case 'create_transfer': {
+        if (!podePagar) throw new Error('Você não tem permissão para fazer pagamentos.');
         const { data: rec, error: recErr } = await supabase
           .from('financial_records').select('*').eq('id', params.recordId).single();
-        if (recErr || !rec) throw new Error('Lançamento não encontrado.');
+        if (recErr || !daEmpresa(rec)) throw new Error('Lançamento não encontrado.');
         if (rec.type !== 'Despesa') throw new Error('Só é possível pagar lançamentos de despesa.');
         if (rec.status === 'Pago') throw new Error('Este lançamento já está pago.');
         if (rec.asaas_transfer_id) throw new Error('Já existe uma transferência para este lançamento.');
@@ -689,7 +736,7 @@ Deno.serve(async (req: Request) => {
           if (!bankCode || !agency || !account || !b.ownerName || !ownerDoc) {
             throw new Error('Informe banco, agência, conta, titular e CPF/CNPJ do favorecido.');
           }
-          destination = { bankCode, agency, account, accountDigit: digits(b.accountDigit), cpfCnpj: ownerDoc };
+          destination = { bankCode, agency, account, accountDigit: digits(b.accountDigit), cpfCnpj: ownerDoc, ownerName: String(b.ownerName).trim(), bankAccountType: b.bankAccountType || 'CONTA_CORRENTE' };
           payload = {
             value,
             bankAccount: {
@@ -708,10 +755,11 @@ Deno.serve(async (req: Request) => {
           };
         } else {
           // PIX por chave: a do lançamento, ou a informada na hora do pagamento.
-          pixKey = String(params.pixKey || acc.pixKey || '').trim();
+          // A chave vai normalizada — o Asaas recusa CPF/CNPJ com máscara.
           pixKeyType = params.pixKeyType || acc.pixKeyType || null;
+          pixKey = normalizePixKey(params.pixKey || acc.pixKey || '', pixKeyType);
           if (!pixKey) throw new Error('Informe a chave PIX do favorecido.');
-          destination = { pixKey };
+          destination = { pixKey, pixKeyType };
           payload = {
             value,
             pixAddressKey: pixKey,
@@ -722,9 +770,11 @@ Deno.serve(async (req: Request) => {
           };
         }
 
-        const { error: intErr } = await supabase.from('payment_intents').insert({
+        // Pedido de pagamento só é gravado com a chave de serviço: é ele que
+        // libera o saque na validação, então o usuário não pode escrever nele.
+        const { error: intErr } = await admin.from('payment_intents').insert({
           id: intentId,
-          tenant_id: rec.tenant_id,
+          tenant_id: ASAAS_TENANT_ID,
           record_id: rec.id,
           value,
           method,
@@ -755,13 +805,13 @@ Deno.serve(async (req: Request) => {
         } catch (e) {
           // Sem transferência criada a intenção não pode ficar viva: ela é o que
           // autoriza um saque na validação.
-          await supabase.from('payment_intents')
+          await admin.from('payment_intents')
             .update({ status: 'FAILED', refuse_reason: String((e as Error)?.message || e), decided_at: new Date().toISOString() })
             .eq('id', intentId);
           throw e;
         }
 
-        await supabase.from('payment_intents')
+        await admin.from('payment_intents')
           .update({ asaas_transfer_id: transfer.id }).eq('id', intentId);
         await supabase.from('financial_records')
           .update({ asaas_transfer_id: transfer.id }).eq('id', rec.id);
@@ -778,11 +828,12 @@ Deno.serve(async (req: Request) => {
        */
       case 'pay_bill': {
         const line = digits(params.identificationField);
+        if (!podePagar) throw new Error('Você não tem permissão para fazer pagamentos.');
         if (line.length < 44) throw new Error('Linha digitável inválida — confira os números do boleto.');
 
         const { data: rec, error: recErr } = await supabase
           .from('financial_records').select('*').eq('id', params.recordId).single();
-        if (recErr || !rec) throw new Error('Lançamento não encontrado.');
+        if (recErr || !daEmpresa(rec)) throw new Error('Lançamento não encontrado.');
         if (rec.type !== 'Despesa') throw new Error('Só é possível pagar lançamentos de despesa.');
         if (rec.status === 'Pago') throw new Error('Este lançamento já está pago.');
         if (rec.asaas_bill_id) throw new Error('Este lançamento já tem um pagamento no Asaas.');
@@ -801,9 +852,9 @@ Deno.serve(async (req: Request) => {
 
         if (requireApproval) {
           const intentId = `pi_${crypto.randomUUID()}`;
-          const { error: intErr } = await supabase.from('payment_intents').insert({
+          const { error: intErr } = await admin.from('payment_intents').insert({
             id: intentId,
-            tenant_id: rec.tenant_id,
+            tenant_id: ASAAS_TENANT_ID,
             record_id: rec.id,
             value: Math.abs(Number(rec.amount) || 0),
             method: 'BOLETO',
@@ -837,8 +888,9 @@ Deno.serve(async (req: Request) => {
       case 'approve_payment': {
         if (!isAdmin) throw new Error('Somente um administrador pode aprovar pagamentos.');
 
-        const { data: intent, error: intErr } = await supabase
-          .from('payment_intents').select('*').eq('id', params.intentId).single();
+        const { data: intent, error: intErr } = await admin
+          .from('payment_intents').select('*')
+          .eq('id', params.intentId).eq('tenant_id', ASAAS_TENANT_ID).maybeSingle();
         if (intErr || !intent) throw new Error('Pedido de pagamento não encontrado.');
         if (intent.status !== 'PENDING_APPROVAL') {
           throw new Error(`Este pedido já foi processado (${intent.status}).`);
@@ -846,7 +898,7 @@ Deno.serve(async (req: Request) => {
 
         const { data: rec } = await supabase
           .from('financial_records').select('*').eq('id', intent.record_id).single();
-        if (!rec) throw new Error('Lançamento do pedido não existe mais.');
+        if (!daEmpresa(rec)) throw new Error('Lançamento do pedido não existe mais.');
         if (rec.status === 'Pago') throw new Error('Este lançamento já está pago.');
         if (rec.asaas_transfer_id || rec.asaas_bill_id) {
           throw new Error('Este lançamento já foi enviado ao Asaas.');
@@ -865,14 +917,14 @@ Deno.serve(async (req: Request) => {
             : method === 'PIX_QR' ? await asaas('/pix/qrCodes/pay', 'POST', payload)
               : await asaas('/transfers', 'POST', payload);
         } catch (e) {
-          await supabase.from('payment_intents')
+          await admin.from('payment_intents')
             .update({ status: 'FAILED', refuse_reason: String((e as Error)?.message || e), decided_at: new Date().toISOString(), approved_by: user.id })
             .eq('id', intent.id);
           throw e;
         }
 
         // Boleto nao passa pela validacao de saque: ja nasce resolvido.
-        await supabase.from('payment_intents').update({
+        await admin.from('payment_intents').update({
           status: method === 'BOLETO' ? 'APPROVED' : 'AWAITING_APPROVAL',
           approved_by: user.id,
           asaas_transfer_id: feito.id,
@@ -889,13 +941,14 @@ Deno.serve(async (req: Request) => {
 
       case 'reject_payment': {
         if (!isAdmin) throw new Error('Somente um administrador pode recusar pagamentos.');
-        const { data: intent } = await supabase
-          .from('payment_intents').select('id, status').eq('id', params.intentId).single();
+        const { data: intent } = await admin
+          .from('payment_intents').select('id, status')
+          .eq('id', params.intentId).eq('tenant_id', ASAAS_TENANT_ID).maybeSingle();
         if (!intent) throw new Error('Pedido de pagamento não encontrado.');
         if (intent.status !== 'PENDING_APPROVAL') {
           throw new Error(`Este pedido já foi processado (${intent.status}).`);
         }
-        await supabase.from('payment_intents').update({
+        await admin.from('payment_intents').update({
           status: 'REJECTED',
           refuse_reason: String(params.reason || 'Recusado no sistema.'),
           approved_by: user.id,

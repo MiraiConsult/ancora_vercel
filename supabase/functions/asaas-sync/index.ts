@@ -6,6 +6,7 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import {
   applySplit, carregarClassificacao, clienteIgnorado, descricaoIgnorada, normalize,
 } from '../_shared/cobrancaAsaas.ts';
+import { CATEGORIA_DEVOLUCAO, devolucoesDoExtrato } from '../_shared/pagamentos.ts';
 
 const ASAAS_BASE_URL = Deno.env.get('ASAAS_BASE_URL') || 'https://api.asaas.com/v3';
 const ASAAS_API_KEY = Deno.env.get('ASAAS_API_KEY') || '';
@@ -108,7 +109,7 @@ Deno.serve(async (req: Request) => {
     const counts = {
       customers_new: 0, customers_linked: 0, payments: 0, subscriptions: 0, bills: 0,
       payments_removed: 0, subscriptions_removed: 0,
-      extrato_novos: 0, extrato_ligados: 0,
+      extrato_novos: 0, extrato_ligados: 0, extrato_devolucoes: 0,
       asaas_balance: null as number | null,
     };
 
@@ -341,6 +342,8 @@ Deno.serve(async (req: Request) => {
     // classificada; o resto (PIX enviado ou recebido por fora, estorno) chega
     // em "A validar" para ser classificado. O passado fica como estava: só
     // lançamento de EXTRATO_DESDE em diante pode ser ligado ao extrato.
+    // Transferência debitada e devolvida (PIX rejeitado depois de sair) entra
+    // com as duas linhas já marcadas como devolução, sem dar baixa em nada.
     let extrato: any[] = [];
     if (asaasBankId) {
       try {
@@ -371,6 +374,15 @@ Deno.serve(async (req: Request) => {
         const { data: rubricaTaxa } = await admin.from('chart_of_accounts')
           .select('id, rubricName').eq('id', 'coa_tarifas_asaas').maybeSingle();
 
+        // Transferências que o sistema pediu e o Asaas não entregou. O id fica
+        // no pedido (payment_intents) mesmo depois de sair do lançamento.
+        const { data: falhasRows } = await admin.from('payment_intents')
+          .select('asaas_transfer_id').eq('tenant_id', tenantId)
+          .in('status', ['FAILED', 'REFUSED']).not('asaas_transfer_id', 'is', null);
+        const devolucoes = devolucoesDoExtrato(
+          extrato, new Set((falhasRows || []).map((r: any) => r.asaas_transfer_id)),
+        );
+
         const novos: any[] = [];
         for (const t of extrato) {
           if (!t?.id || ligados.has(t.id)) continue;
@@ -379,7 +391,10 @@ Deno.serve(async (req: Request) => {
           const tipo = String(t.type || '');
           const data = String(t.date || '').slice(0, 10);
           const ehTaxa = tipo.includes('FEE');
-          if (!ehTaxa) {
+          // Débito devolvido e o estorno dele: o dinheiro foi e voltou. Não é
+          // pagamento de nada, então não procura lançamento para dar baixa.
+          const devolucao = devolucoes.get(t.id);
+          if (!ehTaxa && !devolucao) {
             if (t.paymentId && cobrancas.has(t.paymentId)) continue;
             if (t.transferId && transferencias.has(t.transferId)) continue;
             if (t.billId && contasPagas.has(t.billId)) continue;
@@ -399,6 +414,7 @@ Deno.serve(async (req: Request) => {
             }
           }
           const classificada = ehTaxa && rubricaTaxa;
+          if (devolucao) counts.extrato_devolucoes++;
           novos.push({
             id: `fx${t.id}`,
             tenant_id: tenantId,
@@ -411,9 +427,11 @@ Deno.serve(async (req: Request) => {
             paymentDate: data,
             bankId: asaasBankId,
             asaas_transaction_id: t.id,
-            category: classificada ? rubricaTaxa.rubricName : 'A CLASSIFICAR',
+            category: devolucao ? CATEGORIA_DEVOLUCAO : classificada ? rubricaTaxa.rubricName : 'A CLASSIFICAR',
             rubricId: classificada ? rubricaTaxa.id : null,
-            needsValidation: !classificada,
+            // Devolução conta no saldo (foi e voltou) e fica fora do DRE.
+            needsValidation: !classificada && !devolucao,
+            ...(devolucao ? { non_operating: true } : {}),
           });
         }
         if (novos.length) {

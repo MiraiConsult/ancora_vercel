@@ -7,6 +7,7 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import {
   carregarClassificacao, clienteIgnorado, descricaoIgnorada, normalize,
 } from '../_shared/cobrancaAsaas.ts';
+import { casarPedidoPixQr, soData } from '../_shared/pagamentos.ts';
 
 const WEBHOOK_TOKEN = Deno.env.get('ASAAS_WEBHOOK_TOKEN') || '';
 // Conta Asaas única — as contas pagas não trazem tenant, então vêm daqui.
@@ -184,9 +185,31 @@ Deno.serve(async (req: Request) => {
       // Casa pelo externalReference (id da intenção) e cai no id do Asaas
       // quando o evento não trouxer a referência.
       const ref = transfer.externalReference;
-      const { data: intent } = ref
-        ? await admin.from('payment_intents').select('*').eq('id', ref).maybeSingle()
-        : await admin.from('payment_intents').select('*').eq('asaas_transfer_id', transfer.id).maybeSingle();
+      let intent: any = null;
+      if (ref) {
+        intent = (await admin.from('payment_intents').select('*').eq('id', ref).maybeSingle()).data;
+      }
+      if (!intent) {
+        intent = (await admin.from('payment_intents').select('*')
+          .eq('asaas_transfer_id', transfer.id).limit(1).maybeSingle()).data;
+      }
+      if (!intent && !ref && ASAAS_TENANT_ID) {
+        // PIX copia-e-cola: o Asaas avisa com um id que não é o devolvido na
+        // hora do pagamento, e sem referência. Casa pelo valor e pela
+        // descrição, e grava o id de verdade no pedido e no lançamento — é por
+        // ele que os próximos avisos e o extrato reconhecem este pagamento.
+        const { data: abertos } = await admin.from('payment_intents').select('*')
+          .eq('tenant_id', ASAAS_TENANT_ID).eq('method', 'PIX_QR')
+          .in('status', ['AWAITING_APPROVAL', 'APPROVED'])
+          .order('created_at', { ascending: false }).limit(50);
+        intent = casarPedidoPixQr(abertos || [], transfer, Date.now(), event === 'TRANSFER_CREATED');
+        if (intent) {
+          await admin.from('payment_intents').update({ asaas_transfer_id: transfer.id }).eq('id', intent.id);
+          if (intent.record_id) {
+            await admin.from('financial_records').update({ asaas_transfer_id: transfer.id }).eq('id', intent.record_id);
+          }
+        }
+      }
 
       if (intent) {
         const done = event === 'TRANSFER_DONE';
@@ -204,7 +227,8 @@ Deno.serve(async (req: Request) => {
           if (done) {
             await admin.from('financial_records').update({
               status: 'Pago',
-              paymentDate: transfer.effectiveDate || new Date().toISOString().slice(0, 10),
+              // Só a data: o Asaas manda "2026-12-07 09:04:44".
+              paymentDate: soData(transfer.effectiveDate) || new Date().toISOString().slice(0, 10),
             }).eq('id', intent.record_id);
           } else if (dead) {
             // Dinheiro não saiu: volta a conta para a fila de pagamento.

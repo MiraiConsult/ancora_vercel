@@ -1,0 +1,98 @@
+# Publica no Supabase as funções que mudaram no repo, para o que está no ar
+# nunca mais divergir do que está versionado.
+#
+# Só funciona depois de cadastrar o secret SUPABASE_ACCESS_TOKEN no GitHub.
+# Sem ele, o passo de publicação avisa e não faz nada.
+name: Publicar funções
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'supabase/functions/**'
+  workflow_dispatch:
+    inputs:
+      funcoes:
+        description: 'Funções a publicar, separadas por espaço (vazio = todas)'
+        required: false
+        default: ''
+
+concurrency:
+  group: publicar-funcoes
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      PROJECT_REF: ajdqvacuudavitiehopy
+      TODAS: asaas-proxy asaas-webhook asaas-sync asaas-transfer-approval alerts-generate
+      EVENTO: ${{ github.event_name }}
+      PEDIDAS: ${{ inputs.funcoes }}
+      ANTES: ${{ github.event.before }}
+      DEPOIS: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+
+      # Nada vai ao ar com teste quebrado ou função que não compila.
+      - name: Tipos e testes
+        run: npm run check
+      - name: Sintaxe das funções
+        run: npm run check:funcoes
+
+      - name: Decidir o que publicar
+        id: alvo
+        run: |
+          set -euo pipefail
+          if [ "$EVENTO" = "workflow_dispatch" ]; then
+            alvo="${PEDIDAS:-}"
+            [ -z "$alvo" ] && alvo="$TODAS"
+          else
+            if ! mudou=$(git diff --name-only "$ANTES" "$DEPOIS" -- supabase/functions); then
+              echo "::error::Não consegui comparar com o commit anterior. Rode este workflow na mão, dizendo quais funções publicar."
+              exit 1
+            fi
+            alvo=""
+            for f in $TODAS; do
+              if echo "$mudou" | grep -q "^supabase/functions/$f/"; then alvo="$alvo $f"; fi
+            done
+            # Código compartilhado: publica quem o importa.
+            if echo "$mudou" | grep -q "^supabase/functions/_shared/"; then
+              for f in asaas-webhook asaas-sync; do
+                case " $alvo " in *" $f "*) ;; *) alvo="$alvo $f" ;; esac
+              done
+            fi
+          fi
+          for f in $alvo; do
+            case " $TODAS " in *" $f "*) ;; *) echo "::error::Função desconhecida: $f"; exit 1 ;; esac
+          done
+          echo "lista=$(echo $alvo)" >> "$GITHUB_OUTPUT"
+          echo "A publicar: ${alvo:-nada}"
+
+      - uses: supabase/setup-cli@v1
+        if: steps.alvo.outputs.lista != '' && env.SUPABASE_ACCESS_TOKEN != ''
+        with:
+          version: latest
+
+      - name: Publicar
+        if: steps.alvo.outputs.lista != ''
+        env:
+          LISTA: ${{ steps.alvo.outputs.lista }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SUPABASE_ACCESS_TOKEN:-}" ]; then
+            echo "::warning::Secret SUPABASE_ACCESS_TOKEN não cadastrado. Nada foi publicado: $LISTA"
+            exit 0
+          fi
+          for f in $LISTA; do
+            echo "Publicando $f"
+            supabase functions deploy "$f" --project-ref "$PROJECT_REF"
+          done

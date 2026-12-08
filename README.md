@@ -125,3 +125,10 @@ Para suporte, entre em contato através de: andressa_turella@hotmail.com
 ---
 
 Desenvolvido com ❤️ para TaxLab Inteligência Tributária LTDA
+
+## ✅ Verificação e publicação automáticas
+
+- **A cada push** o GitHub roda tipos, testes das regras e build ([.github/workflows/verificar.yml](.github/workflows/verificar.yml)). O build da Vercel roda os mesmos testes: com regra do DRE quebrada, o sistema novo não vai ao ar.
+- **Testes das regras** ficam em `src/lib/__tests__/` (acordo 20%, mensageria e ads, abatimento de despesa, data do lançamento, projeção de assinaturas, rateio do Asaas). Rodar na máquina: `npm test`.
+- **Funções do Supabase** (`supabase/functions/`) são publicadas pelo GitHub quando mudam ([.github/workflows/publicar-funcoes.yml](.github/workflows/publicar-funcoes.yml)). Depende do secret `SUPABASE_ACCESS_TOKEN` no repositório; sem ele o passo só avisa. Com ele, **dar push em `supabase/functions/` é publicar em produção**, inclusive o código que movimenta dinheiro.
+- **Mudanças de banco** ficam em `supabase/migrations/`, com o mesmo número de versão registrado no Supabase.

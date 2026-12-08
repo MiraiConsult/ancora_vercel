@@ -1,0 +1,22 @@
+# Roda a cada push e a cada pull request: tipos, testes das regras e build.
+name: Verificar
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Tipos, testes e build do sistema
+        run: npm run build
+      - name: Sintaxe das funções do Supabase
+        run: npm run check:funcoes

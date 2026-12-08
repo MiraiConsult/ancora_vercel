@@ -2,6 +2,7 @@ import React, { useState, useRef } from 'react';
 import { RevenueType, Bank, User, Product } from '../types';
 import { Plus, Trash2, Save, X, Building, Upload, Download, Package } from 'lucide-react';
 import { supabase } from '../lib/supabaseClient';
+import { gravar } from '../lib/gravar';
 import { ProductsModule } from './ProductsModule';
 
 interface ListsModuleProps {
@@ -59,26 +60,26 @@ export const ListsModule: React.FC<ListsModuleProps> = ({
             ? { ...banks.find(b => b.id === editingId)!, ...bankData } as Bank
             : { id: `b${Date.now()}`, ...bankData } as Omit<Bank, 'tenant_id'>;
 
+        if (editingId && !banks.find(b => b.id === editingId)) return;
+        // Primeiro o banco de dados; a tela só muda se gravou.
+        if (!await gravar(supabase.from('banks').upsert(bank), 'salvar a conta bancária')) return;
         if (editingId) {
-            if (!banks.find(b => b.id === editingId)) return;
             setBanks(prev => prev.map(b => b.id === editingId ? { ...bank, tenant_id: currentUser.tenant_id } as Bank : b));
         } else {
             setBanks(prev => [...prev, { ...bank, tenant_id: currentUser.tenant_id } as Bank]);
         }
-
-        await supabase.from('banks').upsert(bank);
     } else {
         // REVENUE
         if (editingId) {
             const itemToUpdate = revenueTypes.find(i => i.id === editingId);
             if (!itemToUpdate) return;
             const updatedItem = { ...itemToUpdate, name: itemName };
+            if (!await gravar(supabase.from('revenue_types').upsert({ id: updatedItem.id, name: updatedItem.name }), 'salvar o tipo de receita')) return;
             setRevenueTypes(prev => prev.map(i => i.id === editingId ? updatedItem : i));
-            await supabase.from('revenue_types').upsert({ id: updatedItem.id, name: updatedItem.name });
         } else {
             const newItem = { id: `l${Date.now()}`, name: itemName };
+            if (!await gravar(supabase.from('revenue_types').upsert(newItem), 'salvar o tipo de receita')) return;
             setRevenueTypes(prev => [...prev, { ...newItem, tenant_id: currentUser.tenant_id } as RevenueType]);
-            await supabase.from('revenue_types').upsert(newItem);
         }
     }
 
@@ -89,11 +90,11 @@ export const ListsModule: React.FC<ListsModuleProps> = ({
     if (!window.confirm('Excluir item?')) return;
 
     if (activeList === 'BANKS') {
+        if (!await gravar(supabase.from('banks').delete().eq('id', id), 'excluir a conta bancária')) return;
         setBanks(prev => prev.filter(b => b.id !== id));
-        await supabase.from('banks').delete().eq('id', id);
     } else {
+        if (!await gravar(supabase.from('revenue_types').delete().eq('id', id), 'excluir o tipo de receita')) return;
         setRevenueTypes(prev => prev.filter(i => i.id !== id));
-        await supabase.from('revenue_types').delete().eq('id', id);
     }
   };
 
@@ -191,8 +192,8 @@ export const ListsModule: React.FC<ListsModuleProps> = ({
           }).filter(Boolean);
 
           if (itemsToInsert.length > 0) {
+            if (!await gravar(supabase.from('banks').upsert(itemsToInsert), 'importar as contas bancárias')) return;
             setBanks(prev => [...prev, ...itemsToInsert.map(item => ({...item, tenant_id: currentUser.tenant_id}))]);
-            await supabase.from('banks').upsert(itemsToInsert);
           }
         } else {
           // REVENUE
@@ -211,8 +212,8 @@ export const ListsModule: React.FC<ListsModuleProps> = ({
           }).filter(Boolean);
 
           if (itemsToInsert.length > 0) {
+            if (!await gravar(supabase.from('revenue_types').upsert(itemsToInsert), 'importar os tipos de receita')) return;
             setRevenueTypes(prev => [...prev, ...itemsToInsert.map(item => ({...item, tenant_id: currentUser.tenant_id}))]);
-            await supabase.from('revenue_types').upsert(itemsToInsert);
           }
         }
 

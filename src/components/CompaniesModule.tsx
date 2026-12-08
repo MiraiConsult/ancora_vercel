@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { Company, User, NoteColor, FinancialRecord, TransactionType, TransactionStatus, RevenueType, Bank, GeneralNote, Product, Subscription } from '../types';
 import { Search, Plus, Pencil, Trash2, X, Save, User as UserIcon, ChevronDown, StickyNote, TrendingUp, LayoutDashboard, CheckSquare, HelpCircle, LayoutGrid, LayoutList, Square, Copy, ArrowUpDown, Bell, Loader2 } from 'lucide-react';
 import { supabase } from '../lib/supabaseClient';
+import { gravar } from '../lib/gravar';
 import { useExcluirCobrancas } from './useExcluirCobrancas';
 import { ClientNotificationsModal } from './ClientNotificationsModal';
 import { lookupCnpj, isCnpjComplete, maskCnpj } from '../lib/lookup';
@@ -309,12 +310,16 @@ export const CompaniesModule: React.FC<CompaniesModuleProps> = ({
         ? { ...financeRecords.find(f => f.id === editingFinId)!, ...finForm } as FinancialRecord
         : { id: `f${Date.now()}`, companyId: selectedCompany.id, category: 'Geral', ...finForm } as Omit<FinancialRecord, 'tenant_id'>;
 
+      const antes = financeRecords;
       if (editingFinId) setFinanceRecords(prev => prev.map(f => f.id === editingFinId ? { ...record, tenant_id: selectedCompany.tenant_id } as FinancialRecord : f)); 
       else setFinanceRecords(prev => [{ ...record, tenant_id: selectedCompany.tenant_id } as FinancialRecord, ...prev]);
       
       setIsFinModalOpen(false);
       if (isMockUser) return;
-      await supabase.from('financial_records').upsert(record);
+      if (!await gravar(supabase.from('financial_records').upsert(record), 'salvar o lançamento')) {
+          setFinanceRecords(antes);
+          setIsFinModalOpen(true);
+      }
   };
   const handleDeleteFinance = async (id: string) => {
       const r = financeRecords.find(f => f.id === id);
@@ -360,18 +365,23 @@ export const CompaniesModule: React.FC<CompaniesModuleProps> = ({
               companyName: selectedCompany.name,
             };
 
+      const notasAntes = generalNotes;
       if (editingNoteId) setGeneralNotes(prev => prev.map(n => n.id === editingNoteId ? { ...note, tenant_id: selectedCompany.tenant_id } as GeneralNote : n));
       else setGeneralNotes(prev => [{ ...note, tenant_id: selectedCompany.tenant_id } as GeneralNote, ...prev]);
 
       setIsNoteModalOpen(false); 
       if (isMockUser) return;
-      await supabase.from('general_notes').upsert(note);
+      if (!await gravar(supabase.from('general_notes').upsert(note), 'salvar a nota')) {
+          setGeneralNotes(notasAntes);
+          setIsNoteModalOpen(true);
+      }
   };
 
   const handleDeleteNote = async (noteId: string) => { 
       if (!selectedCompany) return; 
       if (!window.confirm('Excluir esta nota?')) return; 
       
+      const notasAntes = generalNotes;
       setGeneralNotes(prev => prev.filter(n => n.id !== noteId));
       
       const updatedLegacyNotes = (selectedCompany.notes || []).filter(n => n.id !== noteId);
@@ -380,11 +390,16 @@ export const CompaniesModule: React.FC<CompaniesModuleProps> = ({
           setCompanies(prev => prev.map(c => c.id === selectedCompany.id ? updatedCompany : c));
           setSelectedCompany(updatedCompany);
           // Atualizado para 'clients'
-          if (!isMockUser) await supabase.from('clients').update({ notes: updatedLegacyNotes }).eq('id', selectedCompany.id);
+          if (!isMockUser && !await gravar(supabase.from('clients').update({ notes: updatedLegacyNotes }).eq('id', selectedCompany.id), 'excluir a nota')) {
+              setCompanies(prev => prev.map(c => c.id === selectedCompany.id ? selectedCompany : c));
+              setSelectedCompany(selectedCompany);
+              setGeneralNotes(notasAntes);
+              return;
+          }
       }
 
       if (isMockUser) return;
-      await supabase.from('general_notes').delete().eq('id', noteId);
+      if (!await gravar(supabase.from('general_notes').delete().eq('id', noteId), 'excluir a nota')) setGeneralNotes(notasAntes);
   };
 
   
@@ -473,13 +488,11 @@ export const CompaniesModule: React.FC<CompaniesModuleProps> = ({
   const handleDeleteClick = async (e: React.MouseEvent, id: string) => { 
       e.stopPropagation(); 
       if (window.confirm("Excluir cliente?")) { 
+          // Primeiro o banco: cliente com cobrança ou assinatura pode ser recusado,
+          // e antes ele sumia da tela e voltava no F5.
+          if (!isMockUser && !await gravar(supabase.from('clients').delete().eq('id', id), 'excluir o cliente')) return;
           setCompanies(prev => prev.filter(c => c.id !== id)); 
           if (selectedCompany?.id === id) setSelectedCompany(null); 
-          
-          if (!isMockUser) {
-              // Changed to 'clients' to match new table name
-              await supabase.from('clients').delete().eq('id', id); 
-          }
       } 
   };
   const handleNewClick = () => { setEditingId(null); setFormData({ name: '', cnpj: '', segment: '', location: '', status: 'Prospect' }); setIsModalOpen(true); };
@@ -584,24 +597,27 @@ export const CompaniesModule: React.FC<CompaniesModuleProps> = ({
       const count = selectedIds.size;
       if (!window.confirm(`Tem certeza que deseja excluir ${count} cliente(s)?`)) return;
 
-      // Optimistic delete
-      setCompanies(prev => prev.filter(c => !selectedIds.has(c.id)));
+      // Primeiro o banco: só sai da tela o cliente que realmente foi excluído.
+      // Antes todos sumiam e a mensagem dizia "sucesso" mesmo com o banco recusando.
+      const excluidos = new Set<string>();
+      let recusa = '';
+      for (const id of Array.from(selectedIds)) {
+          if (isMockUser) { excluidos.add(id); continue; }
+          const { error } = await supabase.from('clients').delete().eq('id', id);
+          if (error) recusa = error.message || 'erro desconhecido';
+          else excluidos.add(id);
+      }
 
-      // Close details if selected company is deleted
-      if (selectedCompany && selectedIds.has(selectedCompany.id)) {
+      setCompanies(prev => prev.filter(c => !excluidos.has(c.id)));
+      if (selectedCompany && excluidos.has(selectedCompany.id)) {
           setSelectedCompany(null);
       }
 
-      // Persist to Supabase
-      if (!isMockUser) {
-          const idsArray = Array.from(selectedIds);
-          for (const id of idsArray) {
-              await supabase.from('clients').delete().eq('id', id);
-          }
-      }
-
       setSelectedIds(new Set());
-      alert(`${count} cliente(s) excluído(s) com sucesso!`);
+      const falharam = count - excluidos.size;
+      alert(falharam
+          ? `${excluidos.size} cliente(s) excluído(s). ${falharam} não puderam ser excluídos e continuam na lista.\n\nDetalhe: ${recusa}`
+          : `${count} cliente(s) excluído(s) com sucesso!`);
   };
 
   // --- DUPLICATE HANDLER ---

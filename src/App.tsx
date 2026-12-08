@@ -391,7 +391,8 @@ const App: React.FC = () => {
             plan: 'Premium',
             email: effectiveUser.email
          };
-         await supabase.from('organization_settings').upsert(newTenant);
+         const { error: orgErr } = await supabase.from('organization_settings').upsert(newTenant);
+         if (orgErr) console.error('Não foi possível criar os dados da empresa:', orgErr.message);
          setCurrentTenant(newTenant);
       }
 

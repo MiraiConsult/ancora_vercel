@@ -3,7 +3,6 @@ import React, { useState } from 'react';
 import { User } from '../types';
 import { ArrowRight, Loader2, WifiOff, AlertTriangle, Database, CheckCircle, LogIn, ArrowLeft, Building } from 'lucide-react';
 import { supabase } from '../lib/supabaseClient';
-import { MOCK_USERS } from '../constants';
 
 interface LoginScreenProps {
   onLogin: (user: User) => void;
@@ -58,26 +57,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin, onBack, conne
 
       } else {
           // --- LOGIN LOGIC ---
-          const mockUser = MOCK_USERS.find(u => u.email === email && u.password === password);
-          if (connectionStatus === 'error' && mockUser) {
-              console.log("Logged in with Mock User (Offline mode):", mockUser.name);
-              onLogin(mockUser);
-              return;
-          }
-          
+          // Só entra quem o Supabase autentica. Havia aqui um usuário de
+          // demonstração com senha fixa no código, que abria o sistema (com
+          // dados fictícios) para qualquer pessoa.
           const { error } = await supabase.auth.signInWithPassword({
             email,
             password,
           });
           
-          if (error) {
-              if (mockUser) {
-                  console.log("Logged in with Mock User (Fallback):", mockUser.name);
-                  onLogin(mockUser);
-                  return;
-              }
-              throw error;
-          }
+          if (error) throw error;
       }
       
     } catch (err: any) {

@@ -5,6 +5,7 @@ import { ArrowUpCircle, ArrowDownCircle, AlertCircle, Bot, FileText, PieChart as
 import * as XLSX from 'xlsx';
 import { generateFinancialInsight } from '../services/geminiService';
 import { supabase } from '../lib/supabaseClient';
+import { gravar } from '../lib/gravar';
 import { useExcluirCobrancas } from './useExcluirCobrancas';
 import { CashEvolutionByBank } from './finance/CashEvolutionByBank';
 import { DateRangeFilter, presetRange, inRange, type DateRange } from './DateRangeFilter';
@@ -645,8 +646,8 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({
     setChartOfAccounts(prev => [...prev, entryToSave]);
     
     if (!isMockUser) {
-        const { error } = await supabase.from('chart_of_accounts').insert(entryToSave);
-        if (error) console.error("Error saving rubric:", error);
+        // Sem conferir, a rubrica aparecia no lançamento e não existia no banco.
+        if (!await gravar(supabase.from('chart_of_accounts').insert(entryToSave), 'salvar a rubrica')) return;
     }
     
     setNewRecord(prev => ({...prev, rubricId: entryToSave.id}));
@@ -962,7 +963,7 @@ const newRecords: FinancialRecord[] = [];
     setIsCOAModalOpen(true);
     setCoaFormType('rubric');
   };
-  const handleDeleteRubric = async (e: React.MouseEvent, id: string) => { e.preventDefault(); e.stopPropagation(); if (window.confirm('Tem certeza que deseja excluir esta rubrica?')) { setChartOfAccounts(prev => prev.filter(c => c.id !== id)); if (editingRubricId === id) { setEditingRubricId(null); } if (!isMockUser) { const { error } = await supabase.from('chart_of_accounts').delete().eq('id', id); if (error) console.error("Error deleting rubric:", error); } } };
+  const handleDeleteRubric = async (e: React.MouseEvent, id: string) => { e.preventDefault(); e.stopPropagation(); if (window.confirm('Tem certeza que deseja excluir esta rubrica?')) { const removida = chartOfAccounts.find(c => c.id === id); setChartOfAccounts(prev => prev.filter(c => c.id !== id)); if (editingRubricId === id) { setEditingRubricId(null); } if (!isMockUser) { const ok = await gravar(supabase.from('chart_of_accounts').delete().eq('id', id), 'excluir a rubrica'); if (!ok && removida) setChartOfAccounts(prev => [...prev, removida]); } } };
 
   // --- COA Bulk & Import Handlers ---
   const handleImportCOAClick = () => {
@@ -1384,8 +1385,12 @@ const newRecords: FinancialRecord[] = [];
 
         setRecords(prev => [...recordsToCreate, ...prev]);
         if (!isMockUser) {
-            try { await supabase.from('financial_records').insert(recordsToCreate); } 
-            catch (error) { console.error("Error saving transaction installments:", error); alert(`Error saving transaction installments: ${JSON.stringify(error)}`); }
+            // Falhou: tira as parcelas da tela e deixa o formulário aberto para tentar de novo.
+            if (!await gravar(supabase.from('financial_records').insert(recordsToCreate), 'salvar as parcelas')) {
+                const criados = new Set(recordsToCreate.map(r => r.id));
+                setRecords(prev => prev.filter(r => !criados.has(r.id)));
+                return;
+            }
         }
 
     } else {
@@ -1466,19 +1471,24 @@ const newRecords: FinancialRecord[] = [];
                     console.log('[DEBUG] editingTransactionId:', editingTransactionId);
                     const result = await supabase.from('financial_records').update(updatePayload).eq('id', editingTransactionId);
 
-                    if (result.error) {
-                        console.error("Error updating transaction:", result.error);
-                        alert(`Erro ao atualizar: ${result.error.message}`);
-                    }
+                    if (result.error) throw result.error;
                 } 
-                catch (error) { console.error("Error updating transaction:", error); alert(`Error updating transaction: ${JSON.stringify(error)}`); }
+                catch (error: any) {
+                    // Volta a linha ao que está no banco e mantém o formulário aberto.
+                    console.error("Error updating transaction:", error);
+                    alert(`Não foi possível salvar a alteração. Nada foi gravado.\n\nDetalhe: ${error?.message || error}`);
+                    setRecords(prev => prev.map(rec => rec.id === editingTransactionId ? original : rec));
+                    return;
+                }
             }
         } else {
             const finalRecord: FinancialRecord = { ...transactionToSave, id: `f${Date.now()}`, tenant_id: currentUser.tenant_id } as FinancialRecord;
             setRecords(prev => [finalRecord, ...prev]);
             if (!isMockUser) {
-                try { await supabase.from('financial_records').insert(finalRecord); } 
-                catch (error) { console.error("Error saving transaction:", error); alert(`Error saving transaction: ${JSON.stringify(error)}`); }
+                if (!await gravar(supabase.from('financial_records').insert(finalRecord), 'salvar o lançamento')) {
+                    setRecords(prev => prev.filter(r => r.id !== finalRecord.id));
+                    return;
+                }
             }
         }
     }
@@ -1602,7 +1612,7 @@ const newRecords: FinancialRecord[] = [];
   const rubricSplitTotal = rubricSplit.reduce((acc, sp) => acc + (Number(sp.amount) || 0), 0);
 
   const resetTransactionForm = () => { setNewRecord({ description: '', amount: 0, type: TransactionType.EXPENSE, status: TransactionStatus.PENDING, dueDate: new Date().toISOString().split('T')[0], rubricId: '', revenueTypeId: '', bankId: '', companyId: '', split_revenue: [] }); setInstallmentCount(1); setAmountDistribution('TOTAL'); setInstallmentsPreview([]); setEditingTransactionId(null); setRubricSplit([]);  }
-  const handleStatusChange = async (id: string, newStatus: TransactionStatus) => { const now = new Date().toISOString().split('T')[0]; const record = records.find(r => r.id === id); const updates: any = { status: newStatus }; if (record && newStatus === TransactionStatus.PAID && !record.paymentDate) { updates.paymentDate = now; } setRecords(prev => prev.map(r => { if (r.id === id) { return { ...r, ...updates }; } return r; })); if (!isMockUser) { await supabase.from('financial_records').update(updates).eq('id', id); } };
+  const handleStatusChange = async (id: string, newStatus: TransactionStatus) => { const now = new Date().toISOString().split('T')[0]; const record = records.find(r => r.id === id); const updates: any = { status: newStatus }; if (record && newStatus === TransactionStatus.PAID && !record.paymentDate) { updates.paymentDate = now; } setRecords(prev => prev.map(r => { if (r.id === id) { return { ...r, ...updates }; } return r; })); if (!isMockUser) { const ok = await gravar(supabase.from('financial_records').update(updates).eq('id', id), 'atualizar o status do lançamento'); if (!ok && record) setRecords(prev => prev.map(r => r.id === id ? record : r)); } };
 
   // ... (Bulk actions unchanged) ...
   const handleSelectAll = (filteredRecords: FinancialRecord[]) => { if (selectedRecordIds.size === filteredRecords.length && filteredRecords.length > 0) { setSelectedRecordIds(new Set()); } else { setSelectedRecordIds(new Set(filteredRecords.map(r => r.id))); } };

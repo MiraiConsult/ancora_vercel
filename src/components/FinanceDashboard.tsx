@@ -2764,7 +2764,7 @@ const newRecords: FinancialRecord[] = [];
                                     <td className="overflow-hidden">
                                       <div className="flex items-center gap-2 min-w-0">
                                         <span className="flex-shrink-0 inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full bg-mcsystem-100 text-mcsystem-700 text-[11px] font-bold tabular-nums">{g.rows.length}</span>
-                                        <span className="font-semibold text-gray-900 truncate" title={g.nome}>{g.nome}</span>
+                                        <span className={`font-semibold text-gray-900 ${g.tarifa ? 'flex-shrink-0' : 'truncate'}`} title={g.nome}>{g.nome}</span>
                                         {g.tarifa && (
                                           <span className="text-gray-500 truncate" title={resumoTarifas(g.rows).map(t => `${t.tipo}: ${t.n} (${fmtG(t.total)})`).join('\n')}>
                                             {resumoTarifas(g.rows).map(t => `${t.tipo} ${t.n}`).join(' · ')}

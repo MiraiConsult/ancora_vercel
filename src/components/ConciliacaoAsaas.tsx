@@ -249,7 +249,9 @@ const ItemMovimento: React.FC<{
   soClassificar?: boolean;
 }> = ({ movimento: m, records, setRecords, chartOfAccounts, suppliers, companies, aberto, abrir, fechar, soClassificar }) => {
   const sugestoes = useMemo(() => (soClassificar ? [] : sugestoesPara(m, records)), [m, records, soClassificar]);
-  const melhor = sugestoes[0];
+  // A dica na linha só aparece quando a semelhança é forte: valor igual ou até 5%
+  // de diferença. O resto continua na lista ao abrir Conciliar.
+  const melhor = sugestoes.find(s => s.motivo === 'VALOR_IGUAL' || Math.abs(s.diferenca) <= Math.abs(m.amount) * 0.05);
   const conta = m.asaas_bill_id && !m.asaas_transaction_id ? 'Conta paga no Asaas' : m.id.startsWith('fx') ? 'Extrato' : 'Lançamento';
 
   return (

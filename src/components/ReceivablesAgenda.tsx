@@ -25,6 +25,8 @@ const fmtDate = (iso?: string) => {
   return `${d}/${m}/${y}`;
 };
 const todayISO = () => new Date().toISOString().slice(0, 10);
+/** Busca sem acento e sem caixa: "gdo" acha "GDO", "vitoria" acha "Vitória". */
+const normalizar = (s?: string) => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 const daysBetween = (iso: string) => {
   const t = new Date(); t.setHours(0, 0, 0, 0);
   const d = new Date(iso.slice(0, 10) + 'T00:00:00');
@@ -107,19 +109,33 @@ export const ReceivablesAgenda: React.FC<ReceivablesAgendaProps> = ({ records, c
     return asaasId ? contacts[asaasId] : undefined;
   };
 
-  const open = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return records
-      .filter(r => r.amount >= 0 && (r.status as string) !== 'Pago' && r.dueDate && !r.needsValidation)
-      .filter(r => !q || clientName(r.companyId).toLowerCase().includes(q) || (r.description || '').toLowerCase().includes(q));
-  }, [records, search, companies]);
+  /**
+   * Com algo na busca, a agenda vira a ficha do cliente: tudo que ele já
+   * pagou, o que está atrasado e tudo que falta pagar, sem limite de prazo.
+   * Sem busca, segue a agenda do dia a dia (atrasados e próximos N dias).
+   */
+  const q = normalizar(search.trim());
+  const fichaCliente = q.length >= 2;
+  const casaBusca = (r: FinancialRecord) =>
+    !q || normalizar(clientName(r.companyId)).includes(q) || normalizar(r.description).includes(q);
+
+  const doCliente = useMemo(() =>
+    records.filter(r => r.amount >= 0 && r.dueDate && !r.needsValidation && casaBusca(r)),
+  [records, search, companies]);
+  const open = useMemo(() => doCliente.filter(r => (r.status as string) !== 'Pago'), [doCliente]);
+  const pagos = useMemo(() => !fichaCliente ? [] : doCliente
+    .filter(r => (r.status as string) === 'Pago')
+    .sort((a, b) => (b.paymentDate || b.dueDate).localeCompare(a.paymentDate || a.dueDate)), [doCliente, fichaCliente]);
+  const clientesAchados = useMemo(() => !fichaCliente ? [] : Array.from(new Set(
+    doCliente.map(r => clientName(r.companyId)).filter(n => normalizar(n).includes(q)),
+  )).sort((a, b) => a.localeCompare(b, 'pt-BR')), [doCliente, fichaCliente]);
 
   const today = todayISO();
   const overdue = useMemo(() =>
     open.filter(r => r.dueDate < today).sort((a, b) => a.dueDate.localeCompare(b.dueDate)), [open, today]);
   const upcoming = useMemo(() =>
-    open.filter(r => r.dueDate >= today && daysBetween(r.dueDate) <= horizon)
-      .sort((a, b) => a.dueDate.localeCompare(b.dueDate)), [open, today, horizon]);
+    open.filter(r => r.dueDate >= today && (fichaCliente || daysBetween(r.dueDate) <= horizon))
+      .sort((a, b) => a.dueDate.localeCompare(b.dueDate)), [open, today, horizon, fichaCliente]);
 
   const sum = (list: FinancialRecord[]) => list.reduce((s, r) => s + r.amount, 0);
 
@@ -262,22 +278,36 @@ export const ReceivablesAgenda: React.FC<ReceivablesAgendaProps> = ({ records, c
         />
       )}
 
-      {/* Indicadores */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <Stat label="Em atraso" value={brl(sum(overdue))} hint={`${overdue.length} cobrança(s)`} tone="critical" />
-        <Stat label="Vence hoje" value={brl(sum(dueToday))} hint={`${dueToday.length} cobrança(s)`} tone="warning" />
-        <Stat label="Próximos 7 dias" value={brl(sum(next7))} hint={`${next7.length} cobrança(s)`} tone="neutral" />
-        <Stat label={`Próximos ${horizon} dias`} value={brl(sum(upcoming))} hint={`${upcoming.length} cobrança(s)`} tone="neutral" />
-      </div>
+      {/* Indicadores: da carteira toda, ou do cliente buscado */}
+      {fichaCliente ? (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <Stat label="Já pago" value={brl(sum(pagos))} hint={`${pagos.length} cobrança(s)`} tone="good" />
+          <Stat label="Em atraso" value={brl(sum(overdue))} hint={`${overdue.length} cobrança(s)`} tone="critical" />
+          <Stat label="A vencer" value={brl(sum(upcoming))} hint={`${upcoming.length} cobrança(s)`} tone="neutral" />
+          <Stat label="Total cobrado" value={brl(sum(pagos) + sum(overdue) + sum(upcoming))}
+            hint={clientesAchados.length === 1 ? clientesAchados[0] : `${clientesAchados.length || 'nenhum'} cliente(s) com esse nome`} tone="neutral" />
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <Stat label="Em atraso" value={brl(sum(overdue))} hint={`${overdue.length} cobrança(s)`} tone="critical" />
+          <Stat label="Vence hoje" value={brl(sum(dueToday))} hint={`${dueToday.length} cobrança(s)`} tone="warning" />
+          <Stat label="Próximos 7 dias" value={brl(sum(next7))} hint={`${next7.length} cobrança(s)`} tone="neutral" />
+          <Stat label={`Próximos ${horizon} dias`} value={brl(sum(upcoming))} hint={`${upcoming.length} cobrança(s)`} tone="neutral" />
+        </div>
+      )}
 
       {/* Busca + horizonte */}
       <div className="flex flex-col md:flex-row gap-3">
         <div className="relative flex-1">
           <Search size={18} className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400" />
-          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Buscar cliente ou descrição..."
-            className="w-full pl-11 pr-4 py-2.5 rounded-xl border border-gray-200 focus:border-gray-400 outline-none text-sm" />
+          <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Buscar cliente para ver tudo: pago, atrasado e a vencer…"
+            className="w-full pl-11 pr-10 py-2.5 rounded-xl border border-gray-200 focus:border-gray-400 outline-none text-sm" />
+          {search && (
+            <button onClick={() => setSearch('')} aria-label="Limpar busca"
+              className="absolute right-3 top-1/2 -translate-y-1/2 p-1 rounded-full text-gray-400 hover:text-gray-700 hover:bg-gray-100"><X size={14} /></button>
+          )}
         </div>
-        <div className="relative">
+        <div className={`relative ${fichaCliente ? 'hidden' : ''}`}>
           <select value={horizon} onChange={e => setHorizon(Number(e.target.value))}
             className="appearance-none pl-4 pr-9 py-2.5 rounded-xl border border-gray-200 bg-white text-sm font-medium outline-none focus:border-gray-400">
             <option value={7}>Próximos 7 dias</option>
@@ -289,6 +319,12 @@ export const ReceivablesAgenda: React.FC<ReceivablesAgendaProps> = ({ records, c
           <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
         </div>
       </div>
+
+      {fichaCliente && clientesAchados.length > 1 && (
+        <div className="text-xs text-gray-500">
+          Clientes encontrados: {clientesAchados.join(' · ')}
+        </div>
+      )}
 
       {contactError && (
         <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-4 py-2.5">
@@ -323,11 +359,11 @@ export const ReceivablesAgenda: React.FC<ReceivablesAgendaProps> = ({ records, c
       <div className="bg-white rounded-2xl border border-gray-200/80 overflow-hidden">
         <div className="px-5 py-4 border-b border-gray-100 flex items-center gap-2">
           <CalendarClock size={17} className="text-gray-400" />
-          <h3 className="font-semibold text-gray-900">Próximos vencimentos</h3>
+          <h3 className="font-semibold text-gray-900">{fichaCliente ? 'A vencer' : 'Próximos vencimentos'}</h3>
           <span className="text-xs text-gray-400">{upcoming.length} · {brl(sum(upcoming))}</span>
         </div>
         {upcomingByDate.length === 0 ? (
-          <div className="py-14 text-center text-sm text-gray-300">Nada a vencer nos próximos {horizon} dias</div>
+          <div className="py-14 text-center text-sm text-gray-300">{fichaCliente ? 'Nada a vencer' : `Nada a vencer nos próximos ${horizon} dias`}</div>
         ) : (
           <div>
             {upcomingByDate.map(([date, list]) => {
@@ -351,6 +387,56 @@ export const ReceivablesAgenda: React.FC<ReceivablesAgendaProps> = ({ records, c
           </div>
         )}
       </div>
+
+      {/* Pagos: só na ficha do cliente */}
+      {fichaCliente && (
+        <div className="bg-white rounded-2xl border border-gray-200/80 overflow-hidden">
+          <div className="px-5 py-4 border-b border-gray-100 flex items-center gap-2">
+            <CheckCircle2 size={17} className="text-green-600" />
+            <h3 className="font-semibold text-gray-900">Já pago</h3>
+            <span className="text-xs text-gray-400">{pagos.length} · {brl(sum(pagos))}</span>
+          </div>
+          {pagos.length === 0 ? (
+            <div className="py-10 text-center text-sm text-gray-300">Nenhum pagamento</div>
+          ) : (
+            <div className="divide-y divide-gray-100">
+              {pagos.map(r => {
+                const pn = productName(r.product_id);
+                const pagoEm = (r.paymentDate || '').slice(0, 10);
+                const atrasou = !!pagoEm && pagoEm > r.dueDate.slice(0, 10);
+                return (
+                  <div key={r.id} className="flex flex-col md:flex-row md:items-center gap-3 px-5 py-3 hover:bg-gray-50">
+                    <div className="flex-1 min-w-0 pl-7">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-medium text-gray-900 truncate">{clientName(r.companyId)}</span>
+                        {pn && <span className="text-[11px] bg-gray-100 text-gray-600 px-1.5 py-0.5 rounded">{pn}</span>}
+                      </div>
+                      <div className="text-xs text-gray-400 truncate mt-0.5">{r.description}</div>
+                    </div>
+                    <div className="flex items-center gap-4 flex-shrink-0">
+                      <div className="text-right">
+                        <div className="font-semibold text-green-700 tabular-nums">{brl(r.amount)}</div>
+                        <div className="text-xs text-gray-400">
+                          venceu {fmtDate(r.dueDate)}
+                          {pagoEm && <span className={atrasou ? 'text-amber-700' : ''}> · pago em {fmtDate(pagoEm)}</span>}
+                        </div>
+                      </div>
+                      <div className="w-[38px] flex justify-center">
+                        {r.asaas_invoice_url && (
+                          <a href={r.asaas_invoice_url} target="_blank" rel="noreferrer" title="Abrir fatura"
+                            className="p-2 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-lg">
+                            <ExternalLink size={15} />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {(selecionadas.length > 0 || cancelando) && (
         // Fixa na tela, e não "sticky": o <main> do app tem overflow-x-hidden,
@@ -449,9 +535,9 @@ export const ReceivablesAgenda: React.FC<ReceivablesAgendaProps> = ({ records, c
   );
 };
 
-const Stat: React.FC<{ label: string; value: string; hint: string; tone: 'critical' | 'warning' | 'neutral' }> = ({ label, value, hint, tone }) => {
-  const ring = tone === 'critical' ? 'border-red-200 bg-red-50/40' : tone === 'warning' ? 'border-amber-200 bg-amber-50/40' : 'border-gray-200/80 bg-white';
-  const text = tone === 'critical' ? 'text-red-700' : tone === 'warning' ? 'text-amber-700' : 'text-gray-900';
+const Stat: React.FC<{ label: string; value: string; hint: string; tone: 'critical' | 'warning' | 'neutral' | 'good' }> = ({ label, value, hint, tone }) => {
+  const ring = tone === 'critical' ? 'border-red-200 bg-red-50/40' : tone === 'warning' ? 'border-amber-200 bg-amber-50/40' : tone === 'good' ? 'border-green-200 bg-green-50/40' : 'border-gray-200/80 bg-white';
+  const text = tone === 'critical' ? 'text-red-700' : tone === 'warning' ? 'text-amber-700' : tone === 'good' ? 'text-green-700' : 'text-gray-900';
   return (
     <div className={`rounded-2xl border p-5 ${ring}`}>
       <div className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">{label}</div>

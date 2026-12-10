@@ -33,6 +33,15 @@ interface Props {
   onBuscar: () => Promise<void>;
   buscando: boolean;
   erroBusca?: string | null;
+  /** Abre a compensação de um lançamento; `depois` roda quando ela é gravada. */
+  abrirCompensacao?: (args: AbrirCompensacao) => void;
+}
+
+export interface AbrirCompensacao {
+  lancamento: FinancialRecord;
+  valor: number;
+  data?: string;
+  depois: (atualizado: FinancialRecord) => Promise<void>;
 }
 
 interface Conciliacao {
@@ -68,6 +77,7 @@ const comoLancamento = (row: any): FinancialRecord => ({ ...row, amount: Number(
 
 export const ConciliacaoAsaas: React.FC<Props> = ({
   onFechar, records, setRecords, chartOfAccounts, banks, suppliers = [], companies, onBuscar, buscando, erroBusca,
+  abrirCompensacao,
 }) => {
   const [aba, setAba] = useState<'PENDENTES' | 'CONCILIADOS'>('PENDENTES');
   const [aberto, setAberto] = useState<{ id: string; modo: 'CONCILIAR' | 'CLASSIFICAR' } | null>(null);
@@ -168,6 +178,7 @@ export const ConciliacaoAsaas: React.FC<Props> = ({
                 {pendentes.map(m => (
                   <ItemMovimento key={m.id} movimento={m} records={records} setRecords={setRecords}
                     chartOfAccounts={chartOfAccounts} suppliers={suppliers} companies={companies}
+                    abrirCompensacao={abrirCompensacao}
                     aberto={aberto?.id === m.id ? aberto.modo : null}
                     abrir={modo => setAberto(aberto?.id === m.id && aberto.modo === modo ? null : { id: m.id, modo })}
                     fechar={() => setAberto(null)} />
@@ -247,7 +258,8 @@ const ItemMovimento: React.FC<{
   abrir: (modo: 'CONCILIAR' | 'CLASSIFICAR') => void;
   fechar: () => void;
   soClassificar?: boolean;
-}> = ({ movimento: m, records, setRecords, chartOfAccounts, suppliers, companies, aberto, abrir, fechar, soClassificar }) => {
+  abrirCompensacao?: (args: AbrirCompensacao) => void;
+}> = ({ movimento: m, records, setRecords, chartOfAccounts, suppliers, companies, aberto, abrir, fechar, soClassificar, abrirCompensacao }) => {
   const sugestoes = useMemo(() => (soClassificar ? [] : sugestoesPara(m, records)), [m, records, soClassificar]);
   // A dica na linha só aparece quando a semelhança é forte: valor igual ou até 5%
   // de diferença. O resto continua na lista ao abrir Conciliar.
@@ -283,7 +295,7 @@ const ItemMovimento: React.FC<{
       </div>
       {aberto === 'CONCILIAR' && (
         <PainelConciliar movimento={m} sugestoes={sugestoes} records={records} setRecords={setRecords}
-          suppliers={suppliers} companies={companies} fechar={fechar} />
+          suppliers={suppliers} companies={companies} fechar={fechar} abrirCompensacao={abrirCompensacao} />
       )}
       {aberto === 'CLASSIFICAR' && (
         <PainelClassificar movimento={m} setRecords={setRecords} chartOfAccounts={chartOfAccounts}
@@ -301,10 +313,12 @@ const PainelConciliar: React.FC<{
   suppliers: Supplier[];
   companies: Company[];
   fechar: () => void;
-}> = ({ movimento: m, sugestoes, records, setRecords, suppliers, companies, fechar }) => {
+  abrirCompensacao?: (args: AbrirCompensacao) => void;
+}> = ({ movimento: m, sugestoes, records, setRecords, suppliers, companies, fechar, abrirCompensacao }) => {
   const [busca, setBusca] = useState('');
   const [escolhido, setEscolhido] = useState<string | null>(sugestoes[0]?.record.id || null);
-  const [manterValor, setManterValor] = useState<boolean | null>(null);
+  /** O que fazer quando o valor do banco e o do lançamento não batem. */
+  const [modo, setModo] = useState<'AJUSTAR' | 'MANTER' | 'COMPENSAR' | null>(null);
   const [salvando, setSalvando] = useState(false);
   const [erro, setErro] = useState<string | null>(null);
 
@@ -326,16 +340,16 @@ const PainelConciliar: React.FC<{
   const alvo = records.find(r => r.id === escolhido) || null;
   const diferenca = alvo ? Math.round((m.amount - alvo.amount) * 100) / 100 : 0;
   const rateio = alvo ? temRateio(alvo) : false;
-  const manter = manterValor ?? rateio;
+  // O banco pagou menos que o lançamento: o resto pode ter sido compensado.
+  const podeCompensar = !!alvo && !!abrirCompensacao && Math.abs(m.amount) < Math.abs(alvo.amount);
+  const modoEfetivo = modo ?? (rateio ? 'MANTER' : 'AJUSTAR');
 
-  const conciliar = async () => {
-    if (!alvo) return;
-    setSalvando(true); setErro(null);
+  /** Liga a linha ao lançamento (já com o valor certo, se veio da compensação). */
+  const ligar = async (lancamentoId: string, manter: boolean) => {
     const { data, error } = await supabase.rpc('conciliar_movimento', {
-      p_linha: m.id, p_lancamento: alvo.id, p_manter_valor: diferenca !== 0 && manter,
+      p_linha: m.id, p_lancamento: lancamentoId, p_manter_valor: manter,
     });
-    setSalvando(false);
-    if (error) { setErro(mensagemDeErro(error)); return; }
+    if (error) { setErro(mensagemDeErro(error)); return false; }
     const lanc = data?.lancamento ? comoLancamento(data.lancamento) : null;
     const dif = data?.diferenca ? comoLancamento(data.diferenca) : null;
     setRecords(prev => {
@@ -344,7 +358,27 @@ const PainelConciliar: React.FC<{
       if (dif) lista = [dif, ...lista];
       return lista;
     });
-    fechar();
+    return true;
+  };
+
+  const conciliar = async () => {
+    if (!alvo) return;
+    setErro(null);
+    if (diferenca !== 0 && modoEfetivo === 'COMPENSAR' && abrirCompensacao) {
+      // Primeiro a compensação divide o lançamento; o resto fica igual ao PIX
+      // e a linha é ligada a ele.
+      abrirCompensacao({
+        lancamento: alvo,
+        valor: Math.abs(diferenca),
+        data: m.paymentDate || m.dueDate,
+        depois: async (atualizado) => { if (await ligar(atualizado.id, false)) fechar(); },
+      });
+      return;
+    }
+    setSalvando(true);
+    const ok = await ligar(alvo.id, diferenca !== 0 && modoEfetivo === 'MANTER');
+    setSalvando(false);
+    if (ok) fechar();
   };
 
   return (
@@ -367,7 +401,7 @@ const PainelConciliar: React.FC<{
             return (
               <li key={r.id}>
                 <label className={`flex items-center gap-3 px-3 py-2 rounded-lg border cursor-pointer ${escolhido === r.id ? 'border-mcsystem-500 bg-white' : 'border-transparent hover:bg-white'}`}>
-                  <input type="radio" name={`alvo-${m.id}`} checked={escolhido === r.id} onChange={() => { setEscolhido(r.id); setManterValor(null); }} className="accent-mcsystem-500" />
+                  <input type="radio" name={`alvo-${m.id}`} checked={escolhido === r.id} onChange={() => { setEscolhido(r.id); setModo(null); }} className="accent-mcsystem-500" />
                   <span className="w-20 text-sm tabular-nums text-gray-500">{fmtData(dataDoLancamento(r))}</span>
                   <span className="flex-1 min-w-0">
                     <span className="block text-sm text-gray-900 truncate">{r.description}</span>
@@ -388,13 +422,19 @@ const PainelConciliar: React.FC<{
       {alvo && diferenca !== 0 && (
         <div className="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2.5 text-sm space-y-1.5">
           <p className="text-amber-900">O banco mostra <b>{brl(m.amount)}</b> e o lançamento tem <b>{brl(alvo.amount)}</b>.</p>
+          {podeCompensar && (
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input type="radio" checked={modoEfetivo === 'COMPENSAR'} onChange={() => setModo('COMPENSAR')} className="accent-mcsystem-500" />
+              <span>O resto ({brl(Math.abs(diferenca))}) foi <b>compensado</b> com recebimentos que alguém recebeu por fora (encontro de contas)</span>
+            </label>
+          )}
           <label className={`flex items-center gap-2 ${rateio ? 'opacity-50' : 'cursor-pointer'}`}>
-            <input type="radio" disabled={rateio} checked={!manter} onChange={() => setManterValor(false)} className="accent-mcsystem-500" />
+            <input type="radio" disabled={rateio} checked={modoEfetivo === 'AJUSTAR'} onChange={() => setModo('AJUSTAR')} className="accent-mcsystem-500" />
             O lançamento passa a valer {brl(m.amount)}, o valor do banco
             {rateio && <span className="text-xs text-gray-500">(não dá: o lançamento tem rateio)</span>}
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
-            <input type="radio" checked={manter} onChange={() => setManterValor(true)} className="accent-mcsystem-500" />
+            <input type="radio" checked={modoEfetivo === 'MANTER'} onChange={() => setModo('MANTER')} className="accent-mcsystem-500" />
             Manter {brl(alvo.amount)} e deixar a diferença de {brl(Math.abs(diferenca))} para classificar (juros, taxa)
           </label>
         </div>
@@ -405,7 +445,7 @@ const PainelConciliar: React.FC<{
         <button onClick={fechar} className="px-3 py-1.5 text-sm text-gray-600 hover:bg-gray-100 rounded-lg">Cancelar</button>
         <button onClick={conciliar} disabled={!alvo || salvando}
           className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-sm font-semibold bg-mcsystem-500 text-white hover:bg-mcsystem-400 disabled:opacity-50">
-          {salvando ? <Loader2 size={14} className="animate-spin" /> : <Link2 size={14} />} Conciliar
+          {salvando ? <Loader2 size={14} className="animate-spin" /> : <Link2 size={14} />} {diferenca !== 0 && modoEfetivo === 'COMPENSAR' ? 'Compensar e conciliar' : 'Conciliar'}
         </button>
       </div>
     </div>

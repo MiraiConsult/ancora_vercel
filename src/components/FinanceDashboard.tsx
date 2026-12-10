@@ -17,9 +17,10 @@ import { PayRecordModal } from './PayRecordModal';
 import { isProjected, projectSubscriptions, shiftMonthKey } from '../lib/subscriptionProjection';
 import { RecordsDrillModal } from './RecordsDrillModal';
 import { isAsaasEnabled } from '../config';
-import { ConciliacaoAsaas } from './ConciliacaoAsaas';
+import { ConciliacaoAsaas, type AbrirCompensacao } from './ConciliacaoAsaas';
+import { CompensacaoModal } from './CompensacaoModal';
 import { asaasSyncExtrato } from '../services/asaasService';
-import { contaAsaas, haQuanto } from '../lib/conciliacao';
+import { contaAsaas, haQuanto, podeReceberMovimento } from '../lib/conciliacao';
 import { montarLista, resumoTarifas } from '../lib/listaDoDia';
 
 interface FinanceDashboardProps {
@@ -227,6 +228,8 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({
   // lançamentos a cada 5 minutos, para o que entrou aparecer sem F5.
   const asaasAtivo = isAsaasEnabled(currentUser?.tenant_id);
   const [conciliacaoAberta, setConciliacaoAberta] = useState(false);
+  /** Compensação aberta: a partir do lançamento ou da conciliação de um PIX menor. */
+  const [compensacao, setCompensacao] = useState<(Partial<AbrirCompensacao> & { lancamento: FinancialRecord }) | null>(null);
   const [buscandoAsaas, setBuscandoAsaas] = useState(false);
   const [erroBuscaAsaas, setErroBuscaAsaas] = useState<string | null>(null);
   const buscandoRef = useRef(false);
@@ -2587,6 +2590,15 @@ const newRecords: FinancialRecord[] = [];
                                             className="px-3 py-1.5 bg-mcsystem-900 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5">
                                             <Pencil size={12} /> Editar
                                           </button>
+                                          {/* Só lançamento ainda solto do Asaas: o ligado a PIX, cobrança ou extrato
+                                              precisa ser desconciliado antes. */}
+                                          {podeReceberMovimento(r) ? (
+                                            <button onClick={(e) => { e.stopPropagation(); setCompensacao({ lancamento: r }); }}
+                                              title="Parte do valor foi acertada com outra coisa (ex.: recebimentos que alguém recebeu por fora)"
+                                              className="px-3 py-1.5 border border-mcsystem-300 text-mcsystem-700 rounded-lg text-xs font-semibold hover:bg-mcsystem-50">
+                                              Compensar
+                                            </button>
+                                          ) : null}
                                           <button onClick={(e) => { e.stopPropagation(); setExpandedRecordId(null); }}
                                             className="px-3 py-1.5 border border-gray-200 rounded-lg text-xs text-gray-600 hover:bg-white">
                                             Fechar
@@ -3105,6 +3117,23 @@ const newRecords: FinancialRecord[] = [];
             onBuscar={buscarAsaas}
             buscando={buscandoAsaas}
             erroBusca={erroBuscaAsaas}
+            abrirCompensacao={args => setCompensacao(args)}
+          />
+        )}
+        {compensacao && (
+          <CompensacaoModal
+            lancamento={compensacao.lancamento}
+            valorSugerido={compensacao.valor}
+            dataSugerida={compensacao.data}
+            records={records}
+            setRecords={setRecords}
+            banks={banks}
+            setBanks={setBanks}
+            companies={companies}
+            products={products}
+            chartOfAccounts={chartOfAccounts}
+            onFechar={() => setCompensacao(null)}
+            onConcluido={compensacao.depois}
           />
         )}
         {billTarget && (

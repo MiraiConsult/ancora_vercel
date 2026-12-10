@@ -838,7 +838,10 @@ const BillingList: React.FC<BillingListProps> = ({
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-gray-200/70">
-                              {row.charges.map(c => (
+                              {/* Do mais antigo para o mais novo, e as renovações a emitir no fim:
+                                  antes as emitidas vinham da mais nova para a mais antiga e as a
+                                  emitir depois, e a sequência dos meses ficava embaralhada. */}
+                              {[...row.charges].sort((a, b) => (a.dueDate || '').localeCompare(b.dueDate || '')).map(c => (
                                 <tr key={c.id}>
                                   <td className={`py-2 whitespace-nowrap ${(c.status as string) !== 'Pago' && (c.dueDate || '') < today ? 'text-red-600 font-medium' : 'text-gray-600'}`}>{fmtDate(c.dueDate)}</td>
                                   <td className="py-2 text-gray-500 max-w-xs truncate">{c.description}</td>
@@ -848,7 +851,16 @@ const BillingList: React.FC<BillingListProps> = ({
                                       : [{ id: c.product_id, value: c.amount || 0 }])}
                                   </td>
                                   <td className="py-2 text-right font-medium text-gray-700 whitespace-nowrap">{formatBRL(c.amount)}</td>
-                                  <td className="py-2 text-center">{statusBadge(c.status as string)}</td>
+                                  <td className="py-2 text-center">
+                                    {statusBadge(c.status as string)}
+                                    {/* O vencimento sozinho não diz quando o cliente pagou: a de 30/11
+                                        paga em 08/12 parecia ter sido paga em novembro. */}
+                                    {(c.status as string) === 'Pago' && c.paymentDate && (
+                                      <span className={`block mt-0.5 text-[11px] ${c.paymentDate.slice(0, 10) > (c.dueDate || '') ? 'text-amber-700' : 'text-gray-400'}`}>
+                                        em {fmtDate(c.paymentDate)}
+                                      </span>
+                                    )}
+                                  </td>
                                   <td className="py-2">
                                     <div className="flex items-center justify-center gap-1">
                                       {c.asaas_invoice_url && (

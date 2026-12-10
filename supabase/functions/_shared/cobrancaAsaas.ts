@@ -59,6 +59,32 @@ export const descricaoIgnorada = (descricao?: unknown) => {
   return DESCRICOES_IGNORADAS.some((termo) => d.includes(termo));
 };
 
+/**
+ * Baixa manual que duplica um PIX. O cliente paga por PIX direto, o Asaas
+ * cria sozinho uma cobrança "gerada a partir de Pix recebido", e alguém dá
+ * baixa na cobrança original como "recebida em dinheiro" para ela sair da
+ * lista de atrasadas. O dinheiro entrou uma vez só, mas viravam duas receitas.
+ *
+ * A baixa é a duplicata quando existe, do mesmo cliente, um recebimento de
+ * verdade (não em dinheiro) com o mesmo valor (até 2 centavos de diferença)
+ * em até 7 dias. Cada recebimento cobre uma baixa só.
+ * Devolve os ids do Asaas das baixas que não contam.
+ */
+export function baixasQueDuplicamPix(payments: any[]): Set<string> {
+  const pago = (p: any) => mapStatus(p.status) === 'Pago';
+  const dia = (p: any) => Date.parse(String(p.paymentDate || p.clientPaymentDate || p.confirmedDate || p.dueDate || '').slice(0, 10));
+  const reais = payments.filter((p) => pago(p) && p.status !== 'RECEIVED_IN_CASH');
+  const usados = new Set<string>();
+  const fora = new Set<string>();
+  for (const b of payments.filter((p) => p.status === 'RECEIVED_IN_CASH')) {
+    const par = reais.find((r) => !usados.has(r.id) && r.customer && r.customer === b.customer
+      && Math.abs((Number(r.value) || 0) - (Number(b.value) || 0)) <= 0.02
+      && Math.abs(dia(r) - dia(b)) <= 7 * 86400000);
+    if (par) { usados.add(par.id); fora.add(b.id); }
+  }
+  return fora;
+}
+
 // Mensageria e ads são repasse: o cliente devolve parte do que a Mirai paga
 // ao Facebook. A entrada vai para a rubrica de despesa e abate a saída; a
 // diferença é o gasto da Mirai. Não é receita do produto.

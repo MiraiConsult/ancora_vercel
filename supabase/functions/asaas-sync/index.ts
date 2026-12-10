@@ -6,7 +6,7 @@
 // saldo (agendada a cada 5 minutos). Sem corpo: rodada completa (de hora em hora).
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import {
-  applySplit, carregarClassificacao, clienteIgnorado, descricaoIgnorada, normalize,
+  applySplit, baixasQueDuplicamPix, carregarClassificacao, clienteIgnorado, descricaoIgnorada, normalize,
 } from '../_shared/cobrancaAsaas.ts';
 import { CATEGORIA_DEVOLUCAO, devolucoesDoExtrato } from '../_shared/pagamentos.ts';
 
@@ -303,7 +303,7 @@ Deno.serve(async (req: Request) => {
 
     const counts = {
       customers_new: 0, customers_linked: 0, payments: 0, subscriptions: 0, bills: 0,
-      payments_removed: 0, subscriptions_removed: 0,
+      payments_removed: 0, subscriptions_removed: 0, baixas_duplicadas: 0,
       extrato_novos: 0, extrato_ligados: 0, extrato_devolucoes: 0,
       asaas_balance: null as number | null,
     };
@@ -436,7 +436,17 @@ Deno.serve(async (req: Request) => {
     // A listagem completa, antes do filtro, é a referência do que ainda existe
     // no Asaas. Cobrança apagada lá não vem nela.
     const allPayments = (await asaasList('/payments')).filter((p: any) => !p.deleted);
-    const payments = allPayments.filter((p: any) => !ehIgnorada(p.description, p.customer, p.id));
+    // Baixa "em dinheiro" de cobrança que o cliente pagou por PIX direto: o
+    // PIX já entrou como cobrança própria, então a baixa sai do sistema.
+    const baixasDuplicadas = baixasQueDuplicamPix(allPayments);
+    const payments = allPayments.filter((p: any) =>
+      !ehIgnorada(p.description, p.customer, p.id) && !baixasDuplicadas.has(p.id));
+    if (baixasDuplicadas.size) {
+      const { data: dup } = await admin.from('financial_records').select('id')
+        .eq('tenant_id', tenantId).in('asaas_payment_id', [...baixasDuplicadas]);
+      await deleteIn(admin, 'financial_records', (dup || []).map((r: any) => r.id));
+      counts.baixas_duplicadas = baixasDuplicadas.size;
+    }
     const paymentRows = payments.map((p: any) =>
       linha(p, custToClient.get(p.customer) || byAsaas.get(p.customer)?.id || null, asaasBankId));
     if (paymentRows.length) {

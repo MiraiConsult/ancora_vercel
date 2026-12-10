@@ -51,3 +51,26 @@ describe('status e filtros da importação', () => {
     expect(normalize('Hello Growth')).toBe(normalize('HelloGrowth'));
   });
 });
+
+import { baixasQueDuplicamPix } from '../../../supabase/functions/_shared/cobrancaAsaas';
+
+describe('baixasQueDuplicamPix — baixa em dinheiro de cobrança paga por PIX direto', () => {
+  const pix = { id: 'pix1', customer: 'c1', value: 49.9, status: 'RECEIVED', paymentDate: '2026-10-02' };
+  const baixa = { id: 'cash1', customer: 'c1', value: 49.9, status: 'RECEIVED_IN_CASH', paymentDate: '2026-10-02' };
+
+  it('a baixa com PIX igual do mesmo cliente perto da data não conta', () => {
+    expect([...baixasQueDuplicamPix([pix, baixa])]).toEqual(['cash1']);
+  });
+  it('aceita diferença de centavo e de alguns dias', () => {
+    expect(baixasQueDuplicamPix([{ ...pix, value: 46.25, paymentDate: '2026-10-09' }, { ...baixa, value: 46.24, paymentDate: '2026-10-14' }]).size).toBe(1);
+  });
+  it('baixa em dinheiro sem PIX correspondente continua valendo', () => {
+    expect(baixasQueDuplicamPix([baixa]).size).toBe(0);
+    expect(baixasQueDuplicamPix([{ ...pix, customer: 'c2' }, baixa]).size).toBe(0);
+    expect(baixasQueDuplicamPix([{ ...pix, paymentDate: '2026-11-02' }, baixa]).size).toBe(0);
+    expect(baixasQueDuplicamPix([{ ...pix, value: 99.8 }, baixa]).size).toBe(0);
+  });
+  it('um PIX cobre uma baixa só', () => {
+    expect(baixasQueDuplicamPix([pix, baixa, { ...baixa, id: 'cash2' }]).size).toBe(1);
+  });
+});

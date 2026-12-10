@@ -16,6 +16,9 @@ interface ReceivablesAgendaProps {
   onDeleteCharge?: (r: FinancialRecord) => void;
   /** Exclusão em massa; devolve os ids que de fato saíram. */
   onDeleteCharges?: (rs: FinancialRecord[], onProgress?: (feitos: number, total: number) => void) => Promise<string[]>;
+  /** Busca controlada pela tela de cobranças (a mesma busca filtra as assinaturas). */
+  search?: string;
+  onSearchChange?: (s: string) => void;
 }
 
 const brl = (v: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(v || 0);
@@ -63,11 +66,13 @@ const buildMessage = (clientName: string, r: FinancialRecord, late: number) => {
   ].join('\n');
 };
 
-export const ReceivablesAgenda: React.FC<ReceivablesAgendaProps> = ({ records, companies, products, onEditCharge, onDeleteCharge, onDeleteCharges }) => {
+export const ReceivablesAgenda: React.FC<ReceivablesAgendaProps> = ({ records, companies, products, onEditCharge, onDeleteCharge, onDeleteCharges, search: searchProp, onSearchChange }) => {
   const [contacts, setContacts] = useState<Record<string, AsaasContact>>({});
   const [loadingContacts, setLoadingContacts] = useState(false);
   const [contactError, setContactError] = useState<string | null>(null);
-  const [search, setSearch] = useState('');
+  const [searchLocal, setSearchLocal] = useState('');
+  const search = searchProp ?? searchLocal;
+  const setSearch = onSearchChange ?? setSearchLocal;
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [horizon, setHorizon] = useState(30);
   const [shareCharge, setShareCharge] = useState<FinancialRecord | null>(null);

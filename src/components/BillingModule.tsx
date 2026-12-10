@@ -89,7 +89,6 @@ const projectSchedule = (
  * lista é uma só — a assinatura é a linha, e as cobranças que ela gerou ficam
  * dentro dela; vira linha própria só a cobrança sem assinatura.
  */
-type RowFilter = 'all' | 'sub' | 'avulsa' | 'overdue' | 'inactive';
 
 interface BillingRow {
   id: string;
@@ -117,14 +116,14 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
   companies, setCompanies, products, financeRecords, setFinanceRecords,
   subscriptions, setSubscriptions, revenueTypes, currentUser, onRefresh,
 }) => {
-  const [tab, setTab] = useState<'AGENDA' | 'BILLING'>('AGENDA');
   const [search, setSearch] = useState('');
+  const [mostrarInativas, setMostrarInativas] = useState(false);
+  const [verProjecao, setVerProjecao] = useState(false);
   const [modal, setModal] = useState<null | 'charge' | 'subscription'>(null);
   const [submitting, setSubmitting] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [sortField, setSortField] = useState('date');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
-  const [rowFilter, setRowFilter] = useState<RowFilter>('all');
   /** Filtro de produto das duas abas: '' = todos, SEM_PRODUTO = sem produto. */
   const [productFilter, setProductFilter] = useState('');
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -313,18 +312,22 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
     return [...subRows, ...looseRows];
   }, [charges, subscriptions, companies, products]);
 
+  /**
+   * Seção de assinaturas da tela única. As cobranças avulsas já estão na
+   * agenda logo acima, então aqui só entram assinaturas. Com busca, aparecem
+   * todas as do cliente (ativas e encerradas); sem busca, só as ativas.
+   */
+  const semAcento = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
   const filteredRows = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = semAcento(search.trim());
     const list = rows.filter(row => {
+      if (row.kind !== 'sub') return false;
       if (!casaProduto(row.productIds)) return false;
-      if (rowFilter === 'sub' && row.kind !== 'sub') return false;
-      if (rowFilter === 'avulsa' && row.kind !== 'charge') return false;
-      if (rowFilter === 'overdue' && row.overdue === 0) return false;
-      if (rowFilter === 'inactive' && (row.kind !== 'sub' || row.active)) return false;
+      if (q.length < 2 && !mostrarInativas && !row.active) return false;
       if (!q) return true;
-      return row.client.toLowerCase().includes(q)
-        || row.description.toLowerCase().includes(q)
-        || row.productLabel.toLowerCase().includes(q);
+      return semAcento(row.client).includes(q)
+        || semAcento(row.description).includes(q)
+        || semAcento(row.productLabel).includes(q);
     });
     const dir = sortDir === 'asc' ? 1 : -1;
     const key = (row: BillingRow): string | number => {
@@ -338,7 +341,7 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
       }
     };
     return [...list].sort((a, b) => { const ka = key(a), kb = key(b); return ka < kb ? -dir : ka > kb ? dir : 0; });
-  }, [rows, search, rowFilter, sortField, sortDir, productFilter]);
+  }, [rows, search, mostrarInativas, sortField, sortDir, productFilter]);
 
   const listTotals = useMemo(() => filteredRows.reduce(
     (acc, row) => ({
@@ -370,10 +373,10 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
         <div className="flex items-start gap-4">
           <div className="bg-mcsystem-100 p-3 rounded-xl text-mcsystem-500"><Zap size={28} /></div>
           <div>
-            <h2 className="text-2xl font-bold text-mcsystem-900">Assinaturas e cobranças (Asaas)</h2>
+            <h2 className="text-2xl font-bold text-mcsystem-900">Cobranças (Asaas)</h2>
             <p className="text-gray-500 mt-1 text-sm max-w-xl">
-              Tudo em uma lista só: a assinatura é a linha e as cobranças que ela gerou ficam dentro.
-              O status é atualizado automaticamente quando o cliente paga.
+              Busque o cliente para ver tudo dele numa tela só: o que já pagou, o que está
+              atrasado, o que vai vencer e as assinaturas. O status atualiza sozinho quando o cliente paga.
             </p>
           </div>
         </div>
@@ -402,20 +405,8 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
         </div>
       </div>
 
-      {/* Tabs + filtro de produto */}
+      {/* Filtro de produto (vale para a tela inteira) */}
       <div className="flex flex-wrap items-center gap-2">
-        <button
-          onClick={() => setTab('AGENDA')}
-          className={`px-4 py-2 rounded-lg font-medium text-sm flex items-center gap-2 transition-colors ${tab === 'AGENDA' ? 'bg-mcsystem-900 text-white' : 'bg-white text-gray-600 border border-gray-200 hover:bg-gray-50'}`}
-        >
-          <CalendarClock size={16} /> Agenda de recebimentos
-        </button>
-        <button
-          onClick={() => setTab('BILLING')}
-          className={`px-4 py-2 rounded-lg font-medium text-sm flex items-center gap-2 transition-colors ${tab === 'BILLING' ? 'bg-mcsystem-900 text-white' : 'bg-white text-gray-600 border border-gray-200 hover:bg-gray-50'}`}
-        >
-          <Repeat size={16} /> Assinaturas e cobranças
-        </button>
         <label className="ml-auto flex items-center gap-2 text-sm text-gray-600">
           <span className="hidden sm:inline">Produto</span>
           <select value={productFilter} onChange={e => { setProductFilter(e.target.value); setExpanded(new Set()); }}
@@ -429,40 +420,24 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
       </div>
 
       {/* Content */}
-      {tab === 'AGENDA' ? (
-        <ReceivablesAgenda records={financeRecords.filter(r => casaProduto(idsDoLancamento(r)))} companies={companies} products={products}
-          onEditCharge={setEditCharge} onDeleteCharge={handleDeleteCharge} onDeleteCharges={handleDeleteCharges} />
-      ) : (
-        <>
-          <BillingProjection
-            charges={charges.filter(r => casaProduto(idsDoLancamento(r)))}
-            subscriptions={subscriptions.filter(s => casaProduto(idsDaAssinatura(s)))}
-            products={products} companies={companies} />
+      <ReceivablesAgenda records={financeRecords.filter(r => casaProduto(idsDoLancamento(r)))} companies={companies} products={products}
+        onEditCharge={setEditCharge} onDeleteCharge={handleDeleteCharge} onDeleteCharges={handleDeleteCharges}
+        search={search} onSearchChange={setSearch} />
 
-          <div className="flex flex-col md:flex-row gap-3">
-            <div className="relative flex-1">
-              <Search size={18} className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400" />
-              <input
-                type="text"
-                value={search}
-                onChange={e => setSearch(e.target.value)}
-                placeholder="Buscar por cliente, produto ou descrição..."
-                className="w-full pl-11 pr-4 py-3 rounded-xl border border-gray-200 focus:border-mcsystem-500 focus:ring-2 focus:ring-mcsystem-100 outline-none"
-              />
-            </div>
-            <select
-              value={rowFilter}
-              onChange={e => setRowFilter(e.target.value as RowFilter)}
-              className="px-3 py-3 rounded-xl border border-gray-200 bg-white text-sm text-gray-700 focus:border-mcsystem-500 outline-none"
-              title="Filtrar a lista"
-            >
-              <option value="all">Tudo</option>
-              <option value="sub">Só assinaturas</option>
-              <option value="avulsa">Só cobranças avulsas</option>
-              <option value="overdue">Com atraso</option>
-              <option value="inactive">Assinaturas inativas</option>
-            </select>
-          </div>
+      {/* Assinaturas: mesma busca da agenda */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <h3 className="font-semibold text-gray-900 flex items-center gap-2">
+            <Repeat size={16} className="text-mcsystem-500" />
+            {search.trim().length >= 2 ? 'Assinaturas deste cliente' : mostrarInativas ? 'Assinaturas' : 'Assinaturas ativas'}
+          </h3>
+          {search.trim().length < 2 && (
+            <label className="flex items-center gap-2 text-sm text-gray-500 cursor-pointer">
+              <input type="checkbox" checked={mostrarInativas} onChange={e => setMostrarInativas(e.target.checked)} />
+              mostrar encerradas
+            </label>
+          )}
+        </div>
 
           <BillingList
             rows={filteredRows}
@@ -480,8 +455,22 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
             onInvoiceCharge={c => setInvoiceFor({ kind: 'charge', charge: c })}
             {...sortProps}
           />
-        </>
-      )}
+      </div>
+
+      {/* Projeção: o que vai entrar nos próximos meses (fechada por padrão) */}
+      <div className="space-y-3">
+        <button onClick={() => setVerProjecao(v => !v)}
+          className="font-semibold text-gray-900 flex items-center gap-2 hover:text-mcsystem-700">
+          {verProjecao ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+          <CalendarClock size={16} className="text-mcsystem-500" /> Projeção dos próximos meses
+        </button>
+        {verProjecao && (
+          <BillingProjection
+            charges={charges.filter(r => casaProduto(idsDoLancamento(r)))}
+            subscriptions={subscriptions.filter(s => casaProduto(idsDaAssinatura(s)))}
+            products={products} companies={companies} />
+        )}
+      </div>
 
       {shareCharge && (
         <ChargeShareModal

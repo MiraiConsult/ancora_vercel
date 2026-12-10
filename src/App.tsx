@@ -599,6 +599,7 @@ const handleAddUser = async (newUser: User) => {
             setSubscriptions={setSubscriptions}
             products={products}
             suppliers={suppliers}
+            setSuppliers={setSuppliers}
             subscriptions={subscriptions}
             currentUser={user}
             onRecarregar={recarregarFinanceiro}

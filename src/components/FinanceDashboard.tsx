@@ -36,6 +36,7 @@ interface FinanceDashboardProps {
   setCompanies: React.Dispatch<React.SetStateAction<Company[]>>;
   products: Product[];
   suppliers?: Supplier[];
+  setSuppliers?: React.Dispatch<React.SetStateAction<Supplier[]>>;
   /** Assinaturas ativas — usadas para projetar o caixa além do que o Asaas já emitiu. */
   subscriptions?: Subscription[];
   setSubscriptions?: React.Dispatch<React.SetStateAction<Subscription[]>>;
@@ -132,6 +133,7 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({
     setCompanies,
     products,
     suppliers,
+    setSuppliers,
     subscriptions = [],
     setSubscriptions,
     currentUser,
@@ -335,6 +337,24 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({
 
   const [isNewCompanyModalOpen, setIsNewCompanyModalOpen] = useState(false);
   const [newCompanyData, setNewCompanyData] = useState<Partial<Company>>({ name: '', segment: '' });
+  /**
+   * Renomear o cliente ou fornecedor do lançamento: o nome que veio do Asaas
+   * ou do CNPJ (ex.: "LP SERVIÇOS DE MARKETING LTDA") nem sempre é o nome por
+   * que a gente conhece o cliente. Só muda aqui; o cadastro no Asaas fica como
+   * está, e o sync não sobrescreve nome de cliente que já existe.
+   */
+  const [renomear, setRenomear] = useState<{ tipo: 'c' | 's'; id: string; nome: string } | null>(null);
+  const salvarNovoNome = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renomear) return;
+    const nome = renomear.nome.trim();
+    if (!nome) return;
+    const tabela = renomear.tipo === 'c' ? 'clients' : 'suppliers';
+    if (!isMockUser && !await gravar(supabase.from(tabela).update({ name: nome }).eq('id', renomear.id), 'renomear o cadastro')) return;
+    if (renomear.tipo === 'c') setCompanies(prev => prev.map(c => (c.id === renomear.id ? { ...c, name: nome } : c)));
+    else setSuppliers?.(prev => prev.map(sp => (sp.id === renomear.id ? { ...sp, name: nome } : sp)));
+    setRenomear(null);
+  };
 
   const [isNewRubricModalOpen, setIsNewRubricModalOpen] = useState(false);
   const [newRubricData, setNewRubricData] = useState({ centerCode: '', rubricName: '' });
@@ -3245,7 +3265,12 @@ const newRecords: FinancialRecord[] = [];
                                         ? { ...newRecord, supplier_id: id, companyId: undefined }
                                         : { ...newRecord, companyId: id, supplier_id: undefined });
                                     }}
-                                    placeholder="Vincular a um cliente ou fornecedor..." /><button type="button" onClick={() => setIsNewCompanyModalOpen(true)} className="p-3 bg-gray-100 hover:bg-gray-200 rounded-lg text-gray-600 border border-gray-200" title="Novo Cliente"><Plus size={16}/></button></div></div>
+                                    placeholder="Vincular a um cliente ou fornecedor..." />{(newRecord.companyId || (newRecord.supplier_id && setSuppliers)) && (<button type="button" onClick={() => {
+                                      const fornecedor = newRecord.supplier_id ? (suppliers || []).find(sp => sp.id === newRecord.supplier_id) : undefined;
+                                      const cliente = !fornecedor ? companies.find(c => c.id === newRecord.companyId) : undefined;
+                                      if (fornecedor) setRenomear({ tipo: 's', id: fornecedor.id, nome: fornecedor.name });
+                                      else if (cliente) setRenomear({ tipo: 'c', id: cliente.id, nome: cliente.name });
+                                    }} className="p-3 bg-gray-100 hover:bg-gray-200 rounded-lg text-gray-600 border border-gray-200" title="Renomear este cliente ou fornecedor"><Pencil size={16}/></button>)}<button type="button" onClick={() => setIsNewCompanyModalOpen(true)} className="p-3 bg-gray-100 hover:bg-gray-200 rounded-lg text-gray-600 border border-gray-200" title="Novo Cliente"><Plus size={16}/></button></div></div>
                                 <div><label className="block text-xs font-bold text-gray-500 uppercase tracking-wide mb-1.5">Conta / Banco</label><div className="flex gap-2 items-center"><SearchableSelect options={banks.map(b => ({ value: b.id, label: b.name }))} value={newRecord.bankId} onChange={val => setNewRecord({...newRecord, bankId: val})} placeholder="Selecionar conta..." /><button type="button" onClick={() => setIsNewBankModalOpen(true)} className="p-3 bg-gray-100 hover:bg-gray-200 rounded-lg text-gray-600 border border-gray-200" title="Nova Conta"><Plus size={16}/></button></div></div>
                             </div>
                             
@@ -3605,6 +3630,24 @@ const newRecords: FinancialRecord[] = [];
 
         {isNewRevenueTypeModalOpen && (<div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[110]"><div className="bg-white rounded-xl shadow-lg w-full max-w-sm p-6"><h3 className="font-bold mb-4">Novo Tipo de Receita</h3><form onSubmit={handleSaveNewRevenueType}><input autoFocus value={newRevenueTypeName} onChange={e => setNewRevenueTypeName(e.target.value)} className="w-full border p-2 rounded mb-4" placeholder="Ex: Venda de Produto"/><div className="flex justify-end gap-2"><button type="button" onClick={() => setIsNewRevenueTypeModalOpen(false)}>Cancelar</button><button type="submit" className="bg-mcsystem-500 text-white px-4 py-2 rounded">Salvar</button></div></form></div></div>)}
         {isNewBankModalOpen && (<div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[110]"><div className="bg-white rounded-xl shadow-lg w-full max-w-sm p-6"><h3 className="font-bold mb-4">Nova Conta Bancária</h3><form onSubmit={handleSaveNewBank} className="space-y-3"><input autoFocus value={newBankData.name} onChange={e => setNewBankData({...newBankData, name: e.target.value})} className="w-full border p-2 rounded" placeholder="Nome do Banco"/><div className="grid grid-cols-2 gap-2"><input value={newBankData.agency} onChange={e => setNewBankData({...newBankData, agency: e.target.value})} className="w-full border p-2 rounded" placeholder="Agência"/><input value={newBankData.account} onChange={e => setNewBankData({...newBankData, account: e.target.value})} className="w-full border p-2 rounded" placeholder="Conta"/></div><div className="flex justify-end gap-2 pt-2"><button type="button" onClick={() => setIsNewBankModalOpen(false)}>Cancelar</button><button type="submit" className="bg-mcsystem-500 text-white px-4 py-2 rounded">Salvar</button></div></form></div></div>)}
+        {renomear && (
+          <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[110]" onClick={() => setRenomear(null)}>
+            <div className="bg-white rounded-xl shadow-lg w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
+              <h3 className="font-bold mb-1">Renomear {renomear.tipo === 'c' ? 'cliente' : 'fornecedor'}</h3>
+              <p className="text-sm text-gray-500 mb-4">
+                Vale para todos os lançamentos {renomear.tipo === 'c' ? 'deste cliente' : 'deste fornecedor'}. O cadastro no Asaas não muda.
+              </p>
+              <form onSubmit={salvarNovoNome} className="space-y-3">
+                <input autoFocus value={renomear.nome} onChange={e => setRenomear({ ...renomear, nome: e.target.value })}
+                  className="w-full border border-gray-200 p-2.5 rounded-lg" placeholder="Nome pelo qual vocês conhecem" />
+                <div className="flex justify-end gap-2 pt-2">
+                  <button type="button" onClick={() => setRenomear(null)} className="px-3 py-2 text-gray-600 hover:bg-gray-100 rounded-lg">Cancelar</button>
+                  <button type="submit" className="bg-mcsystem-500 text-white px-4 py-2 rounded-lg font-semibold">Salvar nome</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
         {isNewCompanyModalOpen && (<div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[110]"><div className="bg-white rounded-xl shadow-lg w-full max-w-sm p-6"><h3 className="font-bold mb-4">Novo Cliente/Fornecedor</h3><form onSubmit={handleSaveNewCompany} className="space-y-3"><input autoFocus value={newCompanyData.name} onChange={e => setNewCompanyData({...newCompanyData, name: e.target.value})} className="w-full border p-2 rounded" placeholder="Nome da Empresa"/><div className="flex justify-end gap-2 pt-2"><button type="button" onClick={() => setIsNewCompanyModalOpen(false)}>Cancelar</button><button type="submit" className="bg-mcsystem-500 text-white px-4 py-2 rounded">Salvar</button></div></form></div></div>)}
         {isNewRubricModalOpen && (<div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[110]"><div className="bg-white rounded-xl shadow-lg w-full max-w-sm p-6"><h3 className="font-bold mb-4">Nova Rubrica (Plano de Contas)</h3><form onSubmit={handleSaveNewRubric} className="space-y-3"><select value={newRubricData.centerCode} onChange={e => setNewRubricData({...newRubricData, centerCode: e.target.value})} className="w-full border p-2 rounded bg-white"><option value="">Selecione o Grupo</option>{uniqueCenters.map(c => <option key={c.code} value={c.code}>{c.name}</option>)}</select><input autoFocus value={newRubricData.rubricName} onChange={e => setNewRubricData({...newRubricData, rubricName: e.target.value})} className="w-full border p-2 rounded" placeholder="Nome da Rubrica"/><div className="flex justify-end gap-2 pt-2"><button type="button" onClick={() => setIsNewRubricModalOpen(false)}>Cancelar</button><button type="submit" className="bg-mcsystem-500 text-white px-4 py-2 rounded">Salvar</button></div></form></div></div>)}
 

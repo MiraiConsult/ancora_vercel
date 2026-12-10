@@ -161,9 +161,16 @@ async function processarExtrato(
     extrato, new Set((falhasRows || []).map((r: any) => r.asaas_transfer_id)),
   );
 
+  // Ligação desfeita na tela não volta: o mesmo par linha + lançamento fica
+  // de fora das próximas rodadas.
+  const { data: desfeitasRows } = await admin.from('conciliacoes')
+    .select('transaction_id, record_id').eq('tenant_id', tenantId).not('desfeita_em', 'is', null);
+  const desfeitas = new Set((desfeitasRows || []).map((c: any) => `${c.transaction_id}|${c.record_id}`));
+
   /** Lançamento de mesmo valor, até 5 dias da data, ainda solto. */
-  const acharCandidato = (valor: number, data: string) => (manuais || [])
-    .filter((m: any) => !usados.has(m.id) && Math.abs((Number(m.amount) || 0) - valor) < 0.005
+  const acharCandidato = (txId: string, valor: number, data: string) => (manuais || [])
+    .filter((m: any) => !usados.has(m.id) && !desfeitas.has(`${txId}|${m.id}`)
+      && Math.abs((Number(m.amount) || 0) - valor) < 0.005
       && m.dueDate && Math.abs(diasEntre(m.dueDate, data)) <= 5)
     .sort((a: any, b: any) => Math.abs(diasEntre(a.dueDate, data)) - Math.abs(diasEntre(b.dueDate, data)))[0];
 
@@ -192,7 +199,7 @@ async function processarExtrato(
       if (!parada) continue;
       const valor = Math.round((Number(parada.amount) || 0) * 100) / 100;
       const data = String(parada.paymentDate || parada.dueDate || '').slice(0, 10);
-      const candidato = valor && data ? acharCandidato(valor, data) : null;
+      const candidato = valor && data ? acharCandidato(t.id, valor, data) : null;
       if (!candidato) continue;
       usados.add(candidato.id);
       // A linha sai antes: o id do extrato é único e passa para o lançamento.
@@ -224,7 +231,7 @@ async function processarExtrato(
       if (t.transferId && transferencias.has(t.transferId)) continue;
       if (t.billId && contasPagas.has(t.billId)) continue;
 
-      const candidato = acharCandidato(valor, data);
+      const candidato = acharCandidato(t.id, valor, data);
       if (candidato) {
         usados.add(candidato.id);
         // Só liga o que ninguém ligou antes: o agendamento e o botão da tela

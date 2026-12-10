@@ -107,8 +107,9 @@ function linhaDoExtrato(
  * desfeita na tela de conciliação. Taxa do Asaas entra já classificada;
  * transferência debitada e devolvida entra com as duas linhas marcadas como
  * devolução; o resto (PIX enviado ou recebido por fora, estorno) chega a
- * classificar, e é conciliado na mão. Só lançamento de EXTRATO_DESDE em
- * diante pode ser ligado ao extrato.
+ * classificar, e é conciliado na mão. Linha que já entrou e espera
+ * classificação é ligada depois, se aparecer o lançamento dela. Só lançamento
+ * de EXTRATO_DESDE em diante pode ser ligado ao extrato.
  *
  * `ehCobranca` diz se a linha é o recebimento de uma cobrança (que entra pela
  * importação das cobranças, não por aqui).
@@ -126,6 +127,15 @@ async function processarExtrato(
   const { data: ligadosRows } = await admin.from('financial_records')
     .select('asaas_transaction_id').eq('tenant_id', tenantId).not('asaas_transaction_id', 'is', null);
   const ligados = new Set((ligadosRows || []).map((r: any) => r.asaas_transaction_id));
+
+  // Linhas que já entraram e ainda esperam classificação. Se o lançamento que
+  // elas pagam foi criado depois (comum: o PIX sai e a despesa é lançada em
+  // seguida), elas são ligadas nesta rodada, em vez de esperar para sempre.
+  const { data: esperandoRows } = await admin.from('financial_records')
+    .select('*').eq('tenant_id', tenantId).like('id', 'fx%')
+    .eq('needsValidation', true).eq('non_operating', false).is('rubricId', null)
+    .not('asaas_transaction_id', 'is', null);
+  const esperando = new Map((esperandoRows || []).map((r: any) => [r.asaas_transaction_id, r]));
 
   const { data: conhecidos } = await admin.from('financial_records')
     .select('asaas_transfer_id, asaas_bill_id').eq('tenant_id', tenantId)
@@ -151,9 +161,56 @@ async function processarExtrato(
     extrato, new Set((falhasRows || []).map((r: any) => r.asaas_transfer_id)),
   );
 
+  /** Lançamento de mesmo valor, até 5 dias da data, ainda solto. */
+  const acharCandidato = (valor: number, data: string) => (manuais || [])
+    .filter((m: any) => !usados.has(m.id) && Math.abs((Number(m.amount) || 0) - valor) < 0.005
+      && m.dueDate && Math.abs(diasEntre(m.dueDate, data)) <= 5)
+    .sort((a: any, b: any) => Math.abs(diasEntre(a.dueDate, data)) - Math.abs(diasEntre(b.dueDate, data)))[0];
+
+  /** Registra a ligação automática, para poder ser desfeita na tela. */
+  const registrar = async (t: any, candidato: any, linha: any) => {
+    counts.extrato_ligados++;
+    const { error } = await admin.from('conciliacoes').insert({
+      tenant_id: tenantId,
+      transaction_id: t.id,
+      record_id: candidato.id,
+      origem: 'AUTO',
+      linha,
+      antes: {
+        status: candidato.status, paymentDate: candidato.paymentDate,
+        bankId: candidato.bankId, amount: candidato.amount,
+      },
+    });
+    if (error) console.warn('conciliacao auto:', error.message);
+  };
+
   const novos: any[] = [];
   for (const t of extrato) {
-    if (!t?.id || ligados.has(t.id)) continue;
+    if (!t?.id) continue;
+    if (ligados.has(t.id)) {
+      const parada = esperando.get(t.id);
+      if (!parada) continue;
+      const valor = Math.round((Number(parada.amount) || 0) * 100) / 100;
+      const data = String(parada.paymentDate || parada.dueDate || '').slice(0, 10);
+      const candidato = valor && data ? acharCandidato(valor, data) : null;
+      if (!candidato) continue;
+      usados.add(candidato.id);
+      // A linha sai antes: o id do extrato é único e passa para o lançamento.
+      // Se o lançamento não puder ser ligado, a linha volta como estava.
+      const { data: saiu } = await admin.from('financial_records').delete()
+        .eq('id', parada.id).eq('needsValidation', true).is('rubricId', null).select('id');
+      if (!saiu?.length) continue;
+      const { data: ligou, error } = await admin.from('financial_records')
+        .update({ status: 'Pago', paymentDate: data, bankId: parada.bankId || asaasBankId, asaas_transaction_id: t.id })
+        .eq('id', candidato.id).is('asaas_transaction_id', null).select('id');
+      if (error || !ligou?.length) {
+        if (error) console.warn('extrato religar:', error.message);
+        await admin.from('financial_records').insert(parada);
+        continue;
+      }
+      await registrar(t, candidato, parada);
+      continue;
+    }
     const valor = Math.round((Number(t.value) || 0) * 100) / 100;
     if (!valor) continue;
     const data = String(t.date || '').slice(0, 10);
@@ -167,10 +224,7 @@ async function processarExtrato(
       if (t.transferId && transferencias.has(t.transferId)) continue;
       if (t.billId && contasPagas.has(t.billId)) continue;
 
-      const candidato = (manuais || [])
-        .filter((m: any) => !usados.has(m.id) && Math.abs((Number(m.amount) || 0) - valor) < 0.005
-          && m.dueDate && Math.abs(diasEntre(m.dueDate, data)) <= 5)
-        .sort((a: any, b: any) => Math.abs(diasEntre(a.dueDate, data)) - Math.abs(diasEntre(b.dueDate, data)))[0];
+      const candidato = acharCandidato(valor, data);
       if (candidato) {
         usados.add(candidato.id);
         // Só liga o que ninguém ligou antes: o agendamento e o botão da tela
@@ -180,19 +234,7 @@ async function processarExtrato(
           .eq('id', candidato.id).is('asaas_transaction_id', null).select('id');
         if (error) console.warn('extrato ligar:', error.message);
         if (ligou?.length) {
-          counts.extrato_ligados++;
-          const { error: errConc } = await admin.from('conciliacoes').insert({
-            tenant_id: tenantId,
-            transaction_id: t.id,
-            record_id: candidato.id,
-            origem: 'AUTO',
-            linha,
-            antes: {
-              status: candidato.status, paymentDate: candidato.paymentDate,
-              bankId: candidato.bankId, amount: candidato.amount,
-            },
-          });
-          if (errConc) console.warn('conciliacao auto:', errConc.message);
+          await registrar(t, candidato, linha);
           continue;
         }
       }

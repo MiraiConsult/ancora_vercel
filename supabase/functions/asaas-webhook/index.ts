@@ -249,8 +249,15 @@ Deno.serve(async (req: Request) => {
         : 'Pendente';
 
       if (status === null) {
-        // Pagamento não aconteceu — some com o lançamento se ele existir.
-        await admin.from('financial_records').delete().eq('asaas_bill_id', bill.id);
+        // Pagamento não aconteceu. A linha que o próprio Asaas criou (fb...)
+        // some; o lançamento feito no sistema (pago por aqui, ou conciliado
+        // com a conta) fica, de volta à fila de pagamento. Antes ele era
+        // apagado junto, e a despesa sumia do sistema.
+        await admin.from('financial_records').delete()
+          .eq('asaas_bill_id', bill.id).like('id', 'fb%');
+        await admin.from('financial_records')
+          .update({ status: 'Pendente', paymentDate: null, asaas_bill_id: null })
+          .eq('asaas_bill_id', bill.id);
       } else {
         const { data: existing } = await admin.from('financial_records')
           .select('id').eq('asaas_bill_id', bill.id).maybeSingle();

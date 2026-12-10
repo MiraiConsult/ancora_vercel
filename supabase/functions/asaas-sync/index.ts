@@ -2,6 +2,8 @@
 // Importa/sincroniza customers, payments (cobranças) e subscriptions (assinaturas)
 // da conta Asaas para o sistema. Idempotente (upsert por asaas id).
 // Autorização: JWT de usuário (botão no app) OU header x-sync-secret (cron).
+// Corpo {"modo":"extrato"}: rodada rápida, só os últimos dias do extrato e o
+// saldo (agendada a cada 5 minutos). Sem corpo: rodada completa (de hora em hora).
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import {
   applySplit, carregarClassificacao, clienteIgnorado, descricaoIgnorada, normalize,
@@ -66,6 +68,150 @@ async function deleteIn(admin: any, table: string, ids: string[]) {
   }
 }
 
+/** Uma linha do extrato como lançamento (a classificar, salvo taxa e devolução). */
+function linhaDoExtrato(
+  t: any, tenantId: string, asaasBankId: string, rubricaTaxa: any, devolucao?: string,
+) {
+  const valor = Math.round((Number(t.value) || 0) * 100) / 100;
+  const tipo = String(t.type || '');
+  const data = String(t.date || '').slice(0, 10);
+  const classificada = tipo.includes('FEE') && rubricaTaxa;
+  return {
+    id: `fx${t.id}`,
+    tenant_id: tenantId,
+    description: t.description || tipo || 'Movimento Asaas',
+    amount: valor,
+    type: valor >= 0 ? 'Receita' : 'Despesa',
+    status: 'Pago',
+    dueDate: data,
+    competenceDate: data,
+    paymentDate: data,
+    bankId: asaasBankId,
+    asaas_transaction_id: t.id,
+    category: devolucao ? CATEGORIA_DEVOLUCAO : classificada ? rubricaTaxa.rubricName : 'A CLASSIFICAR',
+    rubricId: classificada ? rubricaTaxa.id : null,
+    // Devolução conta no saldo (foi e voltou) e fica fora do DRE.
+    needsValidation: !classificada && !devolucao,
+    non_operating: !!devolucao,
+    product_manual: false,
+  };
+}
+
+/**
+ * Extrato do Asaas para dentro do sistema.
+ *
+ * Tudo que mexe no saldo do Asaas entra. Cobrança, conta paga e transferência
+ * feitas por aqui já existem e não entram de novo. Lançamento feito à mão com
+ * o mesmo valor, até 5 dias da data, é ligado à linha do extrato e vira pago
+ * nela, em vez de duplicar; a ligação fica em `conciliacoes`, para poder ser
+ * desfeita na tela de conciliação. Taxa do Asaas entra já classificada;
+ * transferência debitada e devolvida entra com as duas linhas marcadas como
+ * devolução; o resto (PIX enviado ou recebido por fora, estorno) chega a
+ * classificar, e é conciliado na mão. Só lançamento de EXTRATO_DESDE em
+ * diante pode ser ligado ao extrato.
+ *
+ * `ehCobranca` diz se a linha é o recebimento de uma cobrança (que entra pela
+ * importação das cobranças, não por aqui).
+ */
+async function processarExtrato(
+  admin: any,
+  tenantId: string,
+  asaasBankId: string,
+  extrato: any[],
+  ehCobranca: (t: any) => boolean,
+  counts: { extrato_novos: number; extrato_ligados: number; extrato_devolucoes: number },
+) {
+  if (!extrato.length) return;
+
+  const { data: ligadosRows } = await admin.from('financial_records')
+    .select('asaas_transaction_id').eq('tenant_id', tenantId).not('asaas_transaction_id', 'is', null);
+  const ligados = new Set((ligadosRows || []).map((r: any) => r.asaas_transaction_id));
+
+  const { data: conhecidos } = await admin.from('financial_records')
+    .select('asaas_transfer_id, asaas_bill_id').eq('tenant_id', tenantId)
+    .or('asaas_transfer_id.not.is.null,asaas_bill_id.not.is.null');
+  const transferencias = new Set((conhecidos || []).map((r: any) => r.asaas_transfer_id).filter(Boolean));
+  const contasPagas = new Set((conhecidos || []).map((r: any) => r.asaas_bill_id).filter(Boolean));
+
+  const { data: manuais } = await admin.from('financial_records')
+    .select('id, amount, dueDate, status, paymentDate, bankId').eq('tenant_id', tenantId)
+    .is('asaas_payment_id', null).is('asaas_bill_id', null).is('asaas_transfer_id', null)
+    .is('asaas_transaction_id', null).gte('dueDate', EXTRATO_DESDE);
+  const usados = new Set<string>();
+
+  const { data: rubricaTaxa } = await admin.from('chart_of_accounts')
+    .select('id, rubricName').eq('id', 'coa_tarifas_asaas').maybeSingle();
+
+  // Transferências que o sistema pediu e o Asaas não entregou. O id fica
+  // no pedido (payment_intents) mesmo depois de sair do lançamento.
+  const { data: falhasRows } = await admin.from('payment_intents')
+    .select('asaas_transfer_id').eq('tenant_id', tenantId)
+    .in('status', ['FAILED', 'REFUSED']).not('asaas_transfer_id', 'is', null);
+  const devolucoes = devolucoesDoExtrato(
+    extrato, new Set((falhasRows || []).map((r: any) => r.asaas_transfer_id)),
+  );
+
+  const novos: any[] = [];
+  for (const t of extrato) {
+    if (!t?.id || ligados.has(t.id)) continue;
+    const valor = Math.round((Number(t.value) || 0) * 100) / 100;
+    if (!valor) continue;
+    const data = String(t.date || '').slice(0, 10);
+    const ehTaxa = String(t.type || '').includes('FEE');
+    // Débito devolvido e o estorno dele: o dinheiro foi e voltou. Não é
+    // pagamento de nada, então não procura lançamento para dar baixa.
+    const devolucao = devolucoes.get(t.id);
+    const linha = linhaDoExtrato(t, tenantId, asaasBankId, rubricaTaxa, devolucao);
+    if (!ehTaxa && !devolucao) {
+      if (t.paymentId && ehCobranca(t)) continue;
+      if (t.transferId && transferencias.has(t.transferId)) continue;
+      if (t.billId && contasPagas.has(t.billId)) continue;
+
+      const candidato = (manuais || [])
+        .filter((m: any) => !usados.has(m.id) && Math.abs((Number(m.amount) || 0) - valor) < 0.005
+          && m.dueDate && Math.abs(diasEntre(m.dueDate, data)) <= 5)
+        .sort((a: any, b: any) => Math.abs(diasEntre(a.dueDate, data)) - Math.abs(diasEntre(b.dueDate, data)))[0];
+      if (candidato) {
+        usados.add(candidato.id);
+        // Só liga o que ninguém ligou antes: o agendamento e o botão da tela
+        // podem rodar ao mesmo tempo.
+        const { data: ligou, error } = await admin.from('financial_records')
+          .update({ status: 'Pago', paymentDate: data, bankId: asaasBankId, asaas_transaction_id: t.id })
+          .eq('id', candidato.id).is('asaas_transaction_id', null).select('id');
+        if (error) console.warn('extrato ligar:', error.message);
+        if (ligou?.length) {
+          counts.extrato_ligados++;
+          const { error: errConc } = await admin.from('conciliacoes').insert({
+            tenant_id: tenantId,
+            transaction_id: t.id,
+            record_id: candidato.id,
+            origem: 'AUTO',
+            linha,
+            antes: {
+              status: candidato.status, paymentDate: candidato.paymentDate,
+              bankId: candidato.bankId, amount: candidato.amount,
+            },
+          });
+          if (errConc) console.warn('conciliacao auto:', errConc.message);
+          continue;
+        }
+      }
+    }
+    if (devolucao) counts.extrato_devolucoes++;
+    novos.push(linha);
+  }
+  if (novos.length) {
+    // Só insere: reescrever apagaria a classificação feita na tela.
+    const { error } = await admin.from('financial_records')
+      .upsert(novos, { onConflict: 'id', ignoreDuplicates: true });
+    if (error) console.warn('extrato:', error.message);
+    else counts.extrato_novos += novos.length;
+  }
+}
+
+/** Dias de extrato que o modo rápido relê a cada rodada. */
+const JANELA_RAPIDA_DIAS = 7;
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
@@ -112,6 +258,43 @@ Deno.serve(async (req: Request) => {
       extrato_novos: 0, extrato_ligados: 0, extrato_devolucoes: 0,
       asaas_balance: null as number | null,
     };
+
+    // ---- Modo rápido: só extrato e saldo ----
+    // Roda a cada 5 minutos (agendamento) e quando a tela de lançamentos abre.
+    // Duas chamadas ao Asaas: os últimos dias do extrato e o saldo. Cobranças,
+    // assinaturas e contas seguem na rodada completa, de hora em hora, e o
+    // recebimento de cobrança chega na hora pelo webhook.
+    const corpo = await req.json().catch(() => ({}));
+    if (corpo?.modo === 'extrato') {
+      const { data: bancosRapido } = await admin.from('banks').select('id, name').eq('tenant_id', tenantId);
+      const bancoAsaas: string | null = (bancosRapido || []).find((b: any) => normalize(b.name) === 'asaas')?.id || null;
+      if (!bancoAsaas) throw new Error('Conta Asaas não cadastrada: rode a sincronização completa primeiro.');
+
+      const inicio = new Date(Date.now() - JANELA_RAPIDA_DIAS * 86400000).toISOString().slice(0, 10);
+      const desde = inicio > EXTRATO_DESDE ? inicio : EXTRATO_DESDE;
+      const recentes = await asaasList(`/financialTransactions?startDate=${desde}`);
+      // Recebimento de cobrança tem paymentId: entra pela importação de cobranças.
+      await processarExtrato(admin, tenantId, bancoAsaas, recentes, (t) => !!t.paymentId, counts);
+
+      // O saldo inicial é ancorado na rodada completa e não muda aqui: só o
+      // saldo real do Asaas, para a tela comparar.
+      try {
+        const bal = await asaas('/finance/balance');
+        const saldoAsaas = Number(bal?.balance);
+        if (Number.isFinite(saldoAsaas)) {
+          await admin.from('banks')
+            .update({ asaas_balance: saldoAsaas, asaas_balance_at: new Date().toISOString() })
+            .eq('id', bancoAsaas);
+          counts.asaas_balance = saldoAsaas;
+        }
+      } catch (e) {
+        console.warn('saldo asaas:', String((e as Error)?.message || e));
+      }
+
+      return new Response(JSON.stringify({ success: true, modo: 'extrato', desde, ...counts }), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
 
     // ---- 1) Customers ----
     const asaasCustomers = await asaasList('/customers');
@@ -335,15 +518,8 @@ Deno.serve(async (req: Request) => {
     }
 
     // ---- 5) Extrato (de EXTRATO_DESDE em diante) ----
-    // Tudo que mexe no saldo do Asaas entra no sistema. Cobrança, conta paga e
-    // transferência feitas por aqui já existem e não entram de novo. Lançamento
-    // feito à mão com o mesmo valor, até 5 dias da data, é ligado à linha do
-    // extrato e vira pago nela, em vez de duplicar. Taxa do Asaas entra já
-    // classificada; o resto (PIX enviado ou recebido por fora, estorno) chega
-    // em "A validar" para ser classificado. O passado fica como estava: só
-    // lançamento de EXTRATO_DESDE em diante pode ser ligado ao extrato.
-    // Transferência debitada e devolvida (PIX rejeitado depois de sair) entra
-    // com as duas linhas já marcadas como devolução, sem dar baixa em nada.
+    // Regras em processarExtrato. Aqui a referência do que é recebimento de
+    // cobrança é a listagem completa do Asaas, inclusive as ignoradas.
     let extrato: any[] = [];
     if (asaasBankId) {
       try {
@@ -351,97 +527,8 @@ Deno.serve(async (req: Request) => {
       } catch (e) {
         console.warn('extrato:', String((e as Error)?.message || e));
       }
-      if (extrato.length) {
-        const { data: ligadosRows } = await admin.from('financial_records')
-          .select('asaas_transaction_id').eq('tenant_id', tenantId).not('asaas_transaction_id', 'is', null);
-        const ligados = new Set((ligadosRows || []).map((r: any) => r.asaas_transaction_id));
-
-        const { data: conhecidos } = await admin.from('financial_records')
-          .select('asaas_transfer_id, asaas_bill_id').eq('tenant_id', tenantId)
-          .or('asaas_transfer_id.not.is.null,asaas_bill_id.not.is.null');
-        const transferencias = new Set((conhecidos || []).map((r: any) => r.asaas_transfer_id).filter(Boolean));
-        const contasPagas = new Set((conhecidos || []).map((r: any) => r.asaas_bill_id).filter(Boolean));
-        // Recebimento de cobrança é a própria cobrança, inclusive as ignoradas
-        // (que são de outro negócio e ficam fora de propósito).
-        const cobrancas = new Set(allPayments.map((p: any) => p.id));
-
-        const { data: manuais } = await admin.from('financial_records')
-          .select('id, amount, dueDate').eq('tenant_id', tenantId)
-          .is('asaas_payment_id', null).is('asaas_bill_id', null).is('asaas_transfer_id', null)
-          .is('asaas_transaction_id', null).gte('dueDate', EXTRATO_DESDE);
-        const usados = new Set<string>();
-
-        const { data: rubricaTaxa } = await admin.from('chart_of_accounts')
-          .select('id, rubricName').eq('id', 'coa_tarifas_asaas').maybeSingle();
-
-        // Transferências que o sistema pediu e o Asaas não entregou. O id fica
-        // no pedido (payment_intents) mesmo depois de sair do lançamento.
-        const { data: falhasRows } = await admin.from('payment_intents')
-          .select('asaas_transfer_id').eq('tenant_id', tenantId)
-          .in('status', ['FAILED', 'REFUSED']).not('asaas_transfer_id', 'is', null);
-        const devolucoes = devolucoesDoExtrato(
-          extrato, new Set((falhasRows || []).map((r: any) => r.asaas_transfer_id)),
-        );
-
-        const novos: any[] = [];
-        for (const t of extrato) {
-          if (!t?.id || ligados.has(t.id)) continue;
-          const valor = Math.round((Number(t.value) || 0) * 100) / 100;
-          if (!valor) continue;
-          const tipo = String(t.type || '');
-          const data = String(t.date || '').slice(0, 10);
-          const ehTaxa = tipo.includes('FEE');
-          // Débito devolvido e o estorno dele: o dinheiro foi e voltou. Não é
-          // pagamento de nada, então não procura lançamento para dar baixa.
-          const devolucao = devolucoes.get(t.id);
-          if (!ehTaxa && !devolucao) {
-            if (t.paymentId && cobrancas.has(t.paymentId)) continue;
-            if (t.transferId && transferencias.has(t.transferId)) continue;
-            if (t.billId && contasPagas.has(t.billId)) continue;
-
-            const candidato = (manuais || [])
-              .filter((m: any) => !usados.has(m.id) && Math.abs((Number(m.amount) || 0) - valor) < 0.005
-                && m.dueDate && Math.abs(diasEntre(m.dueDate, data)) <= 5)
-              .sort((a: any, b: any) => Math.abs(diasEntre(a.dueDate, data)) - Math.abs(diasEntre(b.dueDate, data)))[0];
-            if (candidato) {
-              usados.add(candidato.id);
-              const { error } = await admin.from('financial_records')
-                .update({ status: 'Pago', paymentDate: data, bankId: asaasBankId, asaas_transaction_id: t.id })
-                .eq('id', candidato.id);
-              if (error) console.warn('extrato ligar:', error.message);
-              else counts.extrato_ligados++;
-              continue;
-            }
-          }
-          const classificada = ehTaxa && rubricaTaxa;
-          if (devolucao) counts.extrato_devolucoes++;
-          novos.push({
-            id: `fx${t.id}`,
-            tenant_id: tenantId,
-            description: t.description || tipo || 'Movimento Asaas',
-            amount: valor,
-            type: valor >= 0 ? 'Receita' : 'Despesa',
-            status: 'Pago',
-            dueDate: data,
-            competenceDate: data,
-            paymentDate: data,
-            bankId: asaasBankId,
-            asaas_transaction_id: t.id,
-            category: devolucao ? CATEGORIA_DEVOLUCAO : classificada ? rubricaTaxa.rubricName : 'A CLASSIFICAR',
-            rubricId: classificada ? rubricaTaxa.id : null,
-            // Devolução conta no saldo (foi e voltou) e fica fora do DRE.
-            needsValidation: !classificada && !devolucao,
-            ...(devolucao ? { non_operating: true } : {}),
-          });
-        }
-        if (novos.length) {
-          // Só insere: reescrever apagaria a classificação feita na Validação.
-          const { error } = await admin.from('financial_records')
-            .upsert(novos, { onConflict: 'id', ignoreDuplicates: true });
-          if (error) console.warn('extrato:', error.message);
-          else counts.extrato_novos = novos.length;
-        }
-      }
+      const cobrancas = new Set(allPayments.map((p: any) => p.id));
+      await processarExtrato(admin, tenantId, asaasBankId, extrato, (t) => cobrancas.has(t.paymentId), counts);
     }
 
     // ---- 6) Saldo da conta Asaas ----

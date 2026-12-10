@@ -163,6 +163,8 @@ export interface FinancialRecord {
   asaas_subscription_id?: string;
   /** Parcelamento do Asaas a que a cobrança pertence. */
   asaas_installment_id?: string;
+  /** Linha do extrato do Asaas ligada a este lançamento (conciliação). */
+  asaas_transaction_id?: string;
 }
 
 /** Rateio de um valor entre produtos, em percentual (pct soma 100). */

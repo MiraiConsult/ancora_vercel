@@ -112,6 +112,29 @@ export async function asaasSyncAll() {
   return data as { customers_new: number; customers_linked: number; payments: number; subscriptions: number };
 }
 
+/**
+ * Rodada rápida do sync: só os últimos dias do extrato e o saldo do Asaas.
+ * É a mesma que o agendamento roda a cada 5 minutos; a tela chama ao abrir.
+ */
+export async function asaasSyncExtrato() {
+  const { data, error } = await supabase.functions.invoke('asaas-sync', { body: { modo: 'extrato' } });
+  if (error) {
+    let message = error.message || 'Erro ao buscar o extrato do Asaas.';
+    try {
+      const ctx = (error as any).context;
+      if (ctx && typeof ctx.json === 'function') {
+        const j = await ctx.json();
+        if (j?.error) message = j.error;
+      }
+    } catch {
+      /* ignore */
+    }
+    throw new Error(message);
+  }
+  if (data && data.success === false) throw new Error(data.error || 'Erro Asaas.');
+  return data as { extrato_novos: number; extrato_ligados: number; asaas_balance: number | null };
+}
+
 export const asaasCreateCharge = (params: CreateChargeParams) =>
   invoke('create_charge', params);
 

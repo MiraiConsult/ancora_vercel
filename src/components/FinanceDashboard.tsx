@@ -17,6 +17,10 @@ import { PayRecordModal } from './PayRecordModal';
 import { isProjected, projectSubscriptions, shiftMonthKey } from '../lib/subscriptionProjection';
 import { RecordsDrillModal } from './RecordsDrillModal';
 import { isAsaasEnabled } from '../config';
+import { ConciliacaoAsaas } from './ConciliacaoAsaas';
+import { asaasSyncExtrato } from '../services/asaasService';
+import { contaAsaas, haQuanto } from '../lib/conciliacao';
+import { montarLista, resumoTarifas } from '../lib/listaDoDia';
 
 interface FinanceDashboardProps {
   records: FinancialRecord[];
@@ -39,6 +43,8 @@ interface FinanceDashboardProps {
   initialTab?: MainTab;
   /** Esconde a barra de abas interna (menu lateral já faz a navegação) */
   hideTabs?: boolean;
+  /** Relê lançamentos e contas do banco (depois de buscar o extrato do Asaas). */
+  onRecarregar?: () => Promise<void>;
 }
 
 export type MainTab = 'RECONCILIATION' | 'DRE' | 'COA' | 'VALIDATION' | 'CASH_EVOLUTION';
@@ -129,7 +135,8 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({
     setSubscriptions,
     currentUser,
     initialTab,
-    hideTabs = false
+    hideTabs = false,
+    onRecarregar,
 }) => {
   const productName = (id?: string | null) => products.find(p => p.id === id)?.name || null;
   // 'CASH_EVOLUTION' foi incorporado à tela de Lançamentos (painel recolhível)
@@ -190,9 +197,6 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({
   const [reconFilterStatus, setReconFilterStatus] = useState<TransactionStatus | 'ALL'>('ALL');
   const [reconFilterBank, setReconFilterBank] = useState<string>('ALL');
   const [reconSearch, setReconSearch] = useState('');
-  // A Validação virou um filtro daqui, em vez de tela própria: o lançamento
-  // pendente some do DRE e do Dashboard, então precisa ser fácil de achar.
-  const [reconOnlyPending, setReconOnlyPending] = useState(false);
   /** Período da lista de lançamentos, no mesmo filtro do resto do sistema. */
   const [reconRange, setReconRange] = useState<DateRange>(() => presetRange('MONTH'));
   /** Lançamento aberto na própria linha — evita abrir modal só para conferir. */
@@ -216,6 +220,41 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({
     return !v;
   });
   const [billTarget, setBillTarget] = useState<FinancialRecord | null>(null);
+
+  // --- Asaas: extrato automático e conciliação ---
+  // O agendamento busca o extrato a cada 5 minutos. Esta tela, aberta, pede
+  // uma busca ao entrar (se a última tem mais de 2 minutos) e relê os
+  // lançamentos a cada 5 minutos, para o que entrou aparecer sem F5.
+  const asaasAtivo = isAsaasEnabled(currentUser?.tenant_id);
+  const [conciliacaoAberta, setConciliacaoAberta] = useState(false);
+  const [buscandoAsaas, setBuscandoAsaas] = useState(false);
+  const [erroBuscaAsaas, setErroBuscaAsaas] = useState<string | null>(null);
+  const buscandoRef = useRef(false);
+  const buscarAsaas = async () => {
+    if (buscandoRef.current) return;
+    buscandoRef.current = true;
+    setBuscandoAsaas(true);
+    setErroBuscaAsaas(null);
+    try {
+      await asaasSyncExtrato();
+    } catch (e) {
+      setErroBuscaAsaas('Não foi possível buscar o extrato agora: ' + ((e as Error)?.message || e));
+    }
+    try { await onRecarregar?.(); } finally {
+      buscandoRef.current = false;
+      setBuscandoAsaas(false);
+    }
+  };
+  useEffect(() => {
+    if (!asaasAtivo || activeTab !== 'RECONCILIATION') return;
+    const lidoEm = contaAsaas(banks)?.asaas_balance_at;
+    if (!lidoEm || Date.now() - Date.parse(lidoEm) > 2 * 60 * 1000) buscarAsaas();
+    const t = setInterval(() => {
+      if (document.visibilityState === 'visible' && !buscandoRef.current) onRecarregar?.();
+    }, 5 * 60 * 1000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asaasAtivo, activeTab]);
   const [selectedRecordIds, setSelectedRecordIds] = useState<Set<string>>(new Set());
 
   // Sorting State for Reconciliation
@@ -2305,7 +2344,8 @@ const newRecords: FinancialRecord[] = [];
   };
 
   const renderUnifiedTransactions = () => {
-      const base = reconOnlyPending ? pendingValidationRecords : validRecords;
+      // Pendente de validação fica fora da lista e do DRE; quem cuida dele é a Conciliação.
+      const base = validRecords;
       let filtered = base.filter(r => {
           const matchesType = reconFilterType === 'ALL' || r.type === reconFilterType;
           const matchesStatus = reconFilterStatus === 'ALL' || r.status === reconFilterStatus;
@@ -2445,48 +2485,20 @@ const newRecords: FinancialRecord[] = [];
       const allSelected = filtered.length > 0 && selectedRecordIds.size === filtered.length;
 
       /**
-       * Receitas agrupadas (botão "Agrupar receitas do dia"): as do mesmo
-       * produto na mesma data viram uma linha de resumo, que abre as
-       * receitas dela. Receita sozinha no dia e despesa seguem linha a linha. O
-       * grupo entra na posição da primeira receita dele na ordem da tabela,
-       * então a ordenação continua valendo.
+       * Ordenada por data, a lista anda dia a dia: cabeçalho com o saldo do fim
+       * do dia e, dentro dele, entradas, saídas e as taxas do Asaas numa linha
+       * só (regras em lib/listaDoDia). Por outra coluna, segue a ordem pedida.
        */
-      type Grupo = { kind: 'group'; key: string; nome: string; rows: FinancialRecord[]; tarifa?: boolean };
-      type ItemTabela = { kind: 'row'; r: FinancialRecord } | Grupo;
-      const displayRows: ItemTabela[] = [];
-      const grupos = new Map<string, Grupo>();
-      const agrupar = (key: string, nome: string, r: FinancialRecord, tarifa = false) => {
-        let g = grupos.get(key);
-        if (!g) {
-          g = { kind: 'group', key, rows: [], nome, tarifa };
-          grupos.set(key, g);
-          displayRows.push(g);
-        }
-        g.rows.push(r);
-      };
-      filtered.forEach(r => {
-        const dia = dataDoLancamento(r).slice(0, 10);
-        // Taxas do Asaas vêm uma por cobrança (notificação, boleto, PIX...):
-        // somadas por tipo e por dia, sempre, para não encher a lista.
-        if (r.rubricId === 'coa_tarifas_asaas' && r.amount < 0) {
-          const tipo = (r.description || 'Taxa Asaas').replace(/\s+(da cobrança|- fatura|nr\.).*$/i, '').trim() || 'Taxa Asaas';
-          agrupar(`t|${tipo}|${dia}`, tipo, r, true);
-          return;
-        }
-        if (groupIncomeByProduct && r.amount >= 0) {
-          const produto = r.product_id || '__sem_produto';
-          agrupar(`${produto}|${dia}`, produto === '__sem_produto' ? 'Sem produto' : (products.find(pr => pr.id === produto)?.name || 'Produto'), r);
-          return;
-        }
-        displayRows.push({ kind: 'row', r });
-      });
-      // Grupo de um lançamento só não junta nada: volta a ser linha comum.
-      displayRows.forEach((it, k) => {
-        if (it.kind === 'group' && it.rows.length === 1) displayRows[k] = { kind: 'row', r: it.rows[0] };
+      const porDia = sortConfig.key === 'dueDate';
+      const displayRows = montarLista(filtered, {
+        porDia,
+        agruparReceitas: groupIncomeByProduct,
+        nomeProduto: (id) => products.find(pr => pr.id === id)?.name || 'Produto',
       });
 
       /** Uma linha de lançamento (e o detalhe dela, se aberto). */
       const renderRow = (r: FinancialRecord, idx: number, inGroup = false) => {
+                              const sobDia = porDia;
                               const realValue = r.amount; const isPositiveFlow = realValue >= 0; const isSelected = selectedRecordIds.has(r.id);
                               const saldo = runningBalance.get(r.id) ?? 0;
                               const fmt = (v: number) => Math.abs(v || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -2502,16 +2514,16 @@ const newRecords: FinancialRecord[] = [];
                               <tr onClick={() => setExpandedRecordId(isExpanded ? null : r.id)}
                                   className={`group cursor-pointer [&>td]:border-b [&>td]:border-r [&>td]:border-gray-200 [&>td]:px-2.5 [&>td]:py-1.5 [&>td]:whitespace-nowrap ${isSelected ? 'bg-blue-50' : isExpanded ? 'bg-mcsystem-50/60' : inGroup ? 'bg-mcsystem-50/40 hover:bg-yellow-50/60' : idx % 2 ? 'bg-gray-50/60 hover:bg-yellow-50/60' : 'bg-white hover:bg-yellow-50/60'}`}>
                                   <td className="text-center" onClick={e => e.stopPropagation()}><div onClick={() => handleSelectOne(r.id)} className="cursor-pointer text-gray-300 hover:text-mcsystem-500 inline-flex">{isSelected ? <CheckSquare size={15} className="text-mcsystem-500" /> : <Square size={15} />}</div></td>
-                                  <td className="tabular-nums">{new Date(dataDoLancamento(r)).toLocaleDateString('pt-BR', {timeZone: 'UTC'})}</td>
-                                  <td className="overflow-hidden"><div className="truncate text-gray-900" title={r.description}>{r.description}</div></td>
+                                  <td className="tabular-nums">{sobDia ? '' : new Date(dataDoLancamento(r)).toLocaleDateString('pt-BR', {timeZone: 'UTC'})}</td>
+                                  <td className="overflow-hidden"><div className={`truncate text-gray-900 ${inGroup ? 'pl-4' : ''}`} title={r.description}>{r.description}</div></td>
                                   <td className="max-w-[200px]"><div className="truncate text-gray-600" title={parte}>{parte || <span className="text-gray-300">—</span>}</div></td>
                                   <td className="max-w-[170px]"><div className="truncate text-gray-600" title={categoria}>{categoria}{(r.split_rubrics?.length || 0) > 1 && (<span className="ml-1 text-[11px] font-bold text-mcsystem-700" title={r.split_rubrics!.map(sp => `${chartOfAccounts.find(c => c.id === sp.rubric_id)?.rubricName || 'Rubrica'}: ${sp.description || ''} ${sp.amount}`).join('\n')}>+{r.split_rubrics!.length - 1}</span>)}</div></td>
                                   <td onClick={e => e.stopPropagation()}><div className="relative inline-flex items-center"><span className={`absolute left-1.5 h-2 w-2 rounded-full pointer-events-none ${r.status === TransactionStatus.PAID ? 'bg-green-500' : r.status === TransactionStatus.OVERDUE ? 'bg-red-500' : 'bg-yellow-400'}`} /><select value={r.status} onChange={(e) => handleStatusChange(r.id, e.target.value as TransactionStatus)} className="appearance-none bg-transparent pl-5 pr-5 py-0.5 rounded text-[13px] cursor-pointer outline-none hover:bg-gray-100 focus:ring-1 focus:ring-mcsystem-500"><option value={TransactionStatus.PENDING}>Pendente</option><option value={TransactionStatus.PAID}>Pago</option><option value={TransactionStatus.OVERDUE}>Atrasado</option></select><ChevronDown size={11} className="absolute right-1 pointer-events-none text-gray-400" /></div></td>
                                   {/* Saída mantém o sinal: sem ele, entrada e saída ficariam idênticas fora a cor. */}
                                   <td className={`text-right tabular-nums font-semibold ${isPositiveFlow ? 'text-green-700' : 'text-red-600'}`}>{isPositiveFlow ? '' : '−'}{fmt(realValue)}</td>
-                                  {(() => { const real = saldoAte(dataDoLancamento(r).slice(0, 10)); return (
+                                  {sobDia ? <td /> : (() => { const real = saldoAte(dataDoLancamento(r).slice(0, 10)); return (
                                   <td className={`text-right tabular-nums font-medium ${real < 0 ? 'text-red-600' : 'text-gray-800'}`}>{real < 0 ? '−' : ''}{fmt(real)}</td>); })()}
-                                  {mostrarPrevisto && (() => { const atr = atrasoAte(dataDoLancamento(r).slice(0, 10)); return <td className={`text-right tabular-nums ${atr < 0 ? 'text-red-500' : atr > 0 ? 'text-amber-600' : 'text-gray-300'}`}>{atr ? `${atr < 0 ? '−' : ''}${fmt(atr)}` : '—'}</td>; })()}
+                                  {mostrarPrevisto && (sobDia ? <td /> : (() => { const atr = atrasoAte(dataDoLancamento(r).slice(0, 10)); return <td className={`text-right tabular-nums ${atr < 0 ? 'text-red-500' : atr > 0 ? 'text-amber-600' : 'text-gray-300'}`}>{atr ? `${atr < 0 ? '−' : ''}${fmt(atr)}` : '—'}</td>; })())}
                                   <td className="text-center" onClick={e => e.stopPropagation()}><div className="flex justify-center items-center gap-0.5">{r.amount < 0 && r.status !== TransactionStatus.PAID && !r.asaas_bill_id && !r.asaas_transfer_id && isAsaasEnabled(currentUser?.tenant_id) && (<button type="button" onClick={() => setBillTarget(r)} title="Pagar pelo Asaas (boleto, PIX ou TED)" className="p-1 text-green-600 hover:bg-green-50 rounded"><Barcode size={14}/></button>)}{r.asaas_bill_id && (<span title="Boleto enviado ao Asaas" className="p-1 text-blue-600"><Barcode size={14}/></span>)}<button onClick={(e) => handleEditTransaction(e, r)} title="Editar" className="p-1 text-gray-400 hover:text-mcsystem-600 hover:bg-mcsystem-50 rounded"><Pencil size={14}/></button><button type="button" onClick={(e) => handleDeleteTransaction(e, r.id)} title="Excluir" className="p-1 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded"><Trash2 size={14} className="pointer-events-none" /></button></div></td>
                               </tr>
 
@@ -2591,36 +2603,6 @@ const newRecords: FinancialRecord[] = [];
 
       return (
           <div className="space-y-4 animate-in fade-in">
-              {reconOnlyPending && (
-                pendingValidationRecords.length > 0 ? (
-                  <div className="bg-yellow-50 border border-yellow-200 p-4 rounded-lg flex items-start gap-3">
-                    <AlertCircle className="text-yellow-600 flex-shrink-0 mt-0.5" size={20} />
-                    <div className="flex-1">
-                      <h4 className="font-bold text-yellow-800 text-sm">Pendentes de validação</h4>
-                      <p className="text-sm text-yellow-700 mt-1">
-                        Foram importados ou gerados automaticamente e <b>ficam fora do DRE e do Dashboard</b> até
-                        serem validados. Confira a rubrica de cada um, selecione e clique em Validar.
-                      </p>
-                    </div>
-                    <button onClick={() => { setReconOnlyPending(false); setSelectedRecordIds(new Set()); }}
-                      className="text-yellow-700 hover:text-yellow-900 text-sm font-medium whitespace-nowrap">
-                      Ver todos
-                    </button>
-                  </div>
-                ) : (
-                  <div className="bg-green-50 border border-green-200 p-4 rounded-lg flex items-center gap-3">
-                    <CheckCircle2 className="text-green-600 flex-shrink-0" size={20} />
-                    <p className="text-sm text-green-800 flex-1">
-                      Nenhum lançamento pendente de validação — tudo que existe aqui já entra no DRE e no Dashboard.
-                    </p>
-                    <button onClick={() => { setReconOnlyPending(false); setSelectedRecordIds(new Set()); }}
-                      className="text-green-700 hover:text-green-900 text-sm font-medium whitespace-nowrap">
-                      Ver todos
-                    </button>
-                  </div>
-                )
-              )}
-
               {/* Evolução do caixa — contexto de saldo acima dos lançamentos */}
               <div className="bg-white rounded-lg border border-gray-100 shadow-sm overflow-hidden">
                   <button
@@ -2641,9 +2623,45 @@ const newRecords: FinancialRecord[] = [];
                   )}
               </div>
 
-              <div className="flex flex-col md:flex-row justify-between gap-4 bg-white p-4 rounded-lg border border-gray-100 shadow-sm transition-all">{selectedRecordIds.size > 0 ? (<div className="flex items-center justify-between w-full animate-in slide-in-from-top-2"><div className="flex items-center space-x-4"><div className="bg-mcsystem-500 text-white px-3 py-1.5 rounded-md text-sm font-bold flex items-center shadow-sm"><CheckSquare size={16} className="mr-2"/> {selectedRecordIds.size} Selecionados</div><button onClick={() => setSelectedRecordIds(new Set())} className="text-gray-500 hover:text-gray-700 text-sm flex items-center"><X size={14} className="mr-1"/> Cancelar</button></div><div className="flex items-center space-x-2">{reconOnlyPending && (<button onClick={handleBulkValidate} className="bg-yellow-400 text-yellow-950 hover:bg-yellow-300 px-3 py-1.5 rounded text-xs font-bold transition-colors flex items-center border border-yellow-500"><CheckCircle2 size={14} className="mr-1"/> Validar</button>)}<button onClick={() => handleBulkStatusChange(TransactionStatus.PAID)} className="bg-green-100 text-green-700 hover:bg-green-200 px-3 py-1.5 rounded text-xs font-bold transition-colors flex items-center"><CheckCircle2 size={14} className="mr-1"/> Marcar Pago</button><button onClick={() => handleBulkStatusChange(TransactionStatus.PENDING)} className="bg-yellow-100 text-yellow-700 hover:bg-yellow-200 px-3 py-1.5 rounded text-xs font-bold transition-colors flex items-center"><Clock size={14} className="mr-1"/> Marcar Pendente</button><div className="h-4 w-px bg-gray-300 mx-2"></div><button onClick={handleBulkDuplicate} className="text-blue-600 hover:bg-blue-50 px-3 py-1.5 rounded text-xs font-bold transition-colors flex items-center"><Copy size={14} className="mr-1"/> Duplicar</button><button onClick={handleBulkDelete} className="text-red-600 hover:bg-red-50 px-3 py-1.5 rounded text-xs font-bold transition-colors flex items-center"><Trash2 size={14} className="mr-1"/> Excluir</button></div></div>) : (<><div className="flex gap-3 items-center flex-1 flex-wrap"><div className="relative flex-1 min-w-[200px]"><Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={18} /><input type="text" placeholder="Buscar lançamentos..." className="w-full pl-10 pr-4 py-2 border border-gray-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-mcsystem-500" value={reconSearch} onChange={e => setReconSearch(e.target.value)} /></div><select className="border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white" value={reconFilterType} onChange={e => setReconFilterType(e.target.value as any)}><option value="ALL">Todas Movimentações</option><option value={TransactionType.INCOME}>Receitas</option><option value={TransactionType.EXPENSE}>Despesas</option></select><select className="border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white" value={reconFilterBank} onChange={e => setReconFilterBank(e.target.value as any)}><option value="ALL">Todos os Bancos</option>{banks.map(b => (<option key={b.id} value={b.id}>{b.name}</option>))}</select><select className="border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white" value={reconFilterStatus} onChange={e => setReconFilterStatus(e.target.value as any)}><option value="ALL">Todos Status</option><option value={TransactionStatus.PAID}>Realizado / Pago</option><option value={TransactionStatus.PENDING}>Pendente</option><option value={TransactionStatus.OVERDUE}>Atrasado</option></select><DateRangeFilter value={reconRange} onChange={setReconRange} />{/* Fica sempre visível: escondê-lo quando a fila zera faz o filtro parecer
-    inexistente. Apagado sem pendência, amarelo com a contagem quando há. */}
-<button onClick={toggleMostrarPrevisto} title={mostrarPrevisto ? 'Ocultar a coluna Em atraso' : 'Mostrar a coluna Em atraso (vencidos e não pagos)'} className={`px-3 py-2 rounded-lg text-sm font-medium border flex items-center gap-2 whitespace-nowrap transition-colors ${mostrarPrevisto ? 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50' : 'bg-gray-100 border-gray-200 text-gray-400 hover:bg-gray-200'}`}>{mostrarPrevisto ? <Eye size={15} /> : <EyeOff size={15} />} Em atraso</button><button onClick={toggleGroupIncome} title="Junta numa linha só as receitas do mesmo produto no mesmo dia; clique na linha para abrir" className={`px-3 py-2 rounded-lg text-sm font-medium border flex items-center gap-2 whitespace-nowrap transition-colors ${groupIncomeByProduct ? 'bg-mcsystem-500 border-mcsystem-500 text-white' : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'}`}><Package size={15} /> Agrupar receitas do dia</button><button onClick={() => { setReconOnlyPending(v => !v); setSelectedRecordIds(new Set()); }} title={pendingValidationRecords.length > 0 ? 'Lançamentos importados que ainda não entram no DRE nem no Dashboard' : 'Nenhum lançamento pendente de validação'} className={`px-3 py-2 rounded-lg text-sm font-medium border flex items-center gap-2 whitespace-nowrap transition-colors ${reconOnlyPending ? 'bg-yellow-400 border-yellow-400 text-yellow-950' : pendingValidationRecords.length > 0 ? 'bg-white border-yellow-200 text-yellow-700 hover:bg-yellow-50' : 'bg-white border-gray-200 text-gray-400 hover:bg-gray-50'}`}><AlertCircle size={15} /> A validar{pendingValidationRecords.length > 0 && <span className={`text-[10px] font-bold px-1.5 rounded-full ${reconOnlyPending ? 'bg-yellow-950 text-yellow-100' : 'bg-yellow-400 text-yellow-950'}`}>{pendingValidationRecords.length}</span>}</button></div><button onClick={() => { resetTransactionForm(); setIsModalOpen(true); }} className="bg-mcsystem-500 hover:bg-mcsystem-400 text-white px-4 py-2 rounded-lg font-bold flex items-center shadow-sm whitespace-nowrap"><Plus size={18} className="mr-2" /> Novo Lançamento</button></>)}</div>
+              <div className="flex flex-col md:flex-row justify-between gap-4 bg-white p-4 rounded-lg border border-gray-100 shadow-sm transition-all">{selectedRecordIds.size > 0 ? (<div className="flex items-center justify-between w-full animate-in slide-in-from-top-2"><div className="flex items-center space-x-4"><div className="bg-mcsystem-500 text-white px-3 py-1.5 rounded-md text-sm font-bold flex items-center shadow-sm"><CheckSquare size={16} className="mr-2"/> {selectedRecordIds.size} Selecionados</div><button onClick={() => setSelectedRecordIds(new Set())} className="text-gray-500 hover:text-gray-700 text-sm flex items-center"><X size={14} className="mr-1"/> Cancelar</button></div><div className="flex items-center space-x-2"><button onClick={() => handleBulkStatusChange(TransactionStatus.PAID)} className="bg-green-100 text-green-700 hover:bg-green-200 px-3 py-1.5 rounded text-xs font-bold transition-colors flex items-center"><CheckCircle2 size={14} className="mr-1"/> Marcar Pago</button><button onClick={() => handleBulkStatusChange(TransactionStatus.PENDING)} className="bg-yellow-100 text-yellow-700 hover:bg-yellow-200 px-3 py-1.5 rounded text-xs font-bold transition-colors flex items-center"><Clock size={14} className="mr-1"/> Marcar Pendente</button><div className="h-4 w-px bg-gray-300 mx-2"></div><button onClick={handleBulkDuplicate} className="text-blue-600 hover:bg-blue-50 px-3 py-1.5 rounded text-xs font-bold transition-colors flex items-center"><Copy size={14} className="mr-1"/> Duplicar</button><button onClick={handleBulkDelete} className="text-red-600 hover:bg-red-50 px-3 py-1.5 rounded text-xs font-bold transition-colors flex items-center"><Trash2 size={14} className="mr-1"/> Excluir</button></div></div>) : (
+<div className="w-full space-y-3">
+  {/* Linha 1: período, busca, Asaas e as duas ações. */}
+  <div className="flex flex-wrap items-center gap-3">
+    <DateRangeFilter value={reconRange} onChange={setReconRange} />
+    <div className="relative flex-1 min-w-[220px]"><Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={18} /><input type="text" placeholder="Buscar lançamentos..." className="w-full pl-10 pr-4 py-2 border border-gray-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-mcsystem-500" value={reconSearch} onChange={e => setReconSearch(e.target.value)} /></div>
+    {asaasAtivo && (() => {
+      const lidoEm = contaAsaas(banks)?.asaas_balance_at;
+      const aConciliar = pendingValidationRecords.length;
+      return (
+        <>
+          <button onClick={buscarAsaas} disabled={buscandoAsaas}
+            title={erroBuscaAsaas || 'O extrato do Asaas entra sozinho a cada 5 minutos. Clique para buscar agora.'}
+            className={`px-3 py-2 rounded-lg text-sm border flex items-center gap-2 whitespace-nowrap ${erroBuscaAsaas ? 'border-red-200 text-red-600 bg-red-50' : 'border-gray-200 text-gray-500 bg-white hover:bg-gray-50'}`}>
+            <RefreshCw size={14} className={buscandoAsaas ? 'animate-spin' : ''} />
+            {buscandoAsaas ? 'Buscando no Asaas…' : erroBuscaAsaas ? 'Asaas: erro ao buscar' : `Asaas ${haQuanto(lidoEm)}`}
+          </button>
+          <button onClick={() => setConciliacaoAberta(true)}
+            title="Movimentos do Asaas que o sistema não ligou sozinho a um lançamento"
+            className={`px-3 py-2 rounded-lg text-sm font-semibold border flex items-center gap-2 whitespace-nowrap transition-colors ${aConciliar > 0 ? 'bg-yellow-50 border-yellow-300 text-yellow-800 hover:bg-yellow-100' : 'bg-white border-gray-200 text-gray-500 hover:bg-gray-50'}`}>
+            <ArrowRightLeft size={15} /> Conciliar
+            {aConciliar > 0 && <span className="text-[11px] font-bold px-1.5 rounded-full bg-yellow-400 text-yellow-950">{aConciliar}</span>}
+          </button>
+        </>
+      );
+    })()}
+    <button onClick={() => { resetTransactionForm(); setIsModalOpen(true); }} className="bg-mcsystem-500 hover:bg-mcsystem-400 text-white px-4 py-2 rounded-lg font-bold flex items-center shadow-sm whitespace-nowrap"><Plus size={18} className="mr-2" /> Novo Lançamento</button>
+  </div>
+  {/* Linha 2: filtros e modo de exibição, menores. */}
+  <div className="flex flex-wrap items-center gap-2 text-sm">
+    <select className="border border-gray-200 rounded-lg px-2.5 py-1.5 text-sm bg-white text-gray-600" value={reconFilterType} onChange={e => setReconFilterType(e.target.value as any)}><option value="ALL">Entradas e saídas</option><option value={TransactionType.INCOME}>Só entradas</option><option value={TransactionType.EXPENSE}>Só saídas</option></select>
+    <select className="border border-gray-200 rounded-lg px-2.5 py-1.5 text-sm bg-white text-gray-600" value={reconFilterStatus} onChange={e => setReconFilterStatus(e.target.value as any)}><option value="ALL">Todos os status</option><option value={TransactionStatus.PAID}>Pagos</option><option value={TransactionStatus.PENDING}>Pendentes</option><option value={TransactionStatus.OVERDUE}>Atrasados</option></select>
+    {banks.length > 1 && <select className="border border-gray-200 rounded-lg px-2.5 py-1.5 text-sm bg-white text-gray-600" value={reconFilterBank} onChange={e => setReconFilterBank(e.target.value as any)}><option value="ALL">Todas as contas</option>{banks.map(b => (<option key={b.id} value={b.id}>{b.name}</option>))}</select>}
+    <span className="mx-1 h-5 w-px bg-gray-200" />
+    <button onClick={toggleGroupIncome} title="Junta numa linha só as receitas do mesmo produto no mesmo dia; clique na linha para abrir" className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 whitespace-nowrap transition-colors ${groupIncomeByProduct ? 'bg-mcsystem-50 border-mcsystem-300 text-mcsystem-700' : 'bg-white border-gray-200 text-gray-500 hover:bg-gray-50'}`}><Package size={14} /> Agrupar receitas por produto</button>
+    <button onClick={toggleMostrarPrevisto} title={mostrarPrevisto ? 'Ocultar a coluna Em atraso' : 'Mostrar a coluna Em atraso (vencidos e não pagos)'} className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 whitespace-nowrap transition-colors ${mostrarPrevisto ? 'bg-mcsystem-50 border-mcsystem-300 text-mcsystem-700' : 'bg-white border-gray-200 text-gray-500 hover:bg-gray-50'}`}>{mostrarPrevisto ? <Eye size={14} /> : <EyeOff size={14} />} Coluna Em atraso</button>
+  </div>
+</div>
+)}</div>
               {/* Tabela no jeito de planilha: grade, uma linha por lançamento, cabeçalho
                   fixo ao rolar e totais no rodapé. O clique na linha abre o detalhe. */}
               <div className="bg-white rounded-lg border border-gray-300 shadow-sm overflow-auto max-h-[72vh]">
@@ -2692,6 +2710,33 @@ const newRecords: FinancialRecord[] = [];
                       <tbody>
                           {displayRows.map((item, gi) => {
                               if (item.kind === 'row') return renderRow(item.r, gi);
+                              if (item.kind === 'dia') {
+                                const doDia = item.rows;
+                                const entra = doDia.filter(r => r.amount >= 0).reduce((a, r) => a + r.amount, 0);
+                                const sai = doDia.filter(r => r.amount < 0).reduce((a, r) => a + r.amount, 0);
+                                const liquido = entra + sai;
+                                const fmtD = (v: number) => Math.abs(v || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                                const real = saldoAte(item.dia);
+                                const atr = atrasoAte(item.dia);
+                                const rotulo = new Date(item.dia + 'T12:00:00Z').toLocaleDateString('pt-BR', { timeZone: 'UTC', weekday: 'short', day: '2-digit', month: '2-digit', year: 'numeric' });
+                                return (
+                                  <tr key={'d:' + item.dia} className="bg-gray-100/90 text-[12px] [&>td]:border-b [&>td]:border-r [&>td]:border-gray-300 [&>td]:px-2.5 [&>td]:py-1.5 [&>td]:whitespace-nowrap">
+                                    <td />
+                                    <td colSpan={5} className="font-semibold text-gray-800 capitalize">
+                                      {rotulo}
+                                      <span className="ml-3 font-normal normal-case text-gray-500">
+                                        {doDia.length} lançamento{doDia.length === 1 ? '' : 's'}
+                                        {entra > 0 && <> · entrou <b className="text-green-700 tabular-nums">{fmtD(entra)}</b></>}
+                                        {sai < 0 && <> · saiu <b className="text-red-600 tabular-nums">{fmtD(sai)}</b></>}
+                                      </span>
+                                    </td>
+                                    <td className={`text-right tabular-nums font-semibold ${liquido < 0 ? 'text-red-600' : 'text-green-700'}`}>{liquido < 0 ? '−' : ''}{fmtD(liquido)}</td>
+                                    <td className={`text-right tabular-nums font-bold ${real < 0 ? 'text-red-600' : 'text-gray-900'}`} title="Saldo no fim do dia">{real < 0 ? '−' : ''}{fmtD(real)}</td>
+                                    {mostrarPrevisto && <td className={`text-right tabular-nums ${atr < 0 ? 'text-red-500' : atr > 0 ? 'text-amber-600' : 'text-gray-300'}`}>{atr ? `${atr < 0 ? '−' : ''}${fmtD(atr)}` : '—'}</td>}
+                                    <td />
+                                  </tr>
+                                );
+                              }
                               const g = item;
                               const aberto = openIncomeGroups.has(g.key);
                               const total = g.rows.reduce((a, r) => a + (r.amount || 0), 0);
@@ -2711,18 +2756,27 @@ const newRecords: FinancialRecord[] = [];
                                     className={`group cursor-pointer [&>td]:border-b [&>td]:border-r [&>td]:border-gray-200 [&>td]:px-2.5 [&>td]:py-1.5 [&>td]:whitespace-nowrap ${aberto ? 'bg-mcsystem-50/80' : gi % 2 ? 'bg-gray-50/60 hover:bg-yellow-50/60' : 'bg-white hover:bg-yellow-50/60'}`}>
                                     <td className="text-center" onClick={e => e.stopPropagation()}>
                                       <div onClick={() => setSelectedRecordIds(prev => { const n = new Set(prev); g.rows.forEach(r => todosSel ? n.delete(r.id) : n.add(r.id)); return n; })}
-                                        className="cursor-pointer text-gray-300 hover:text-mcsystem-500 inline-flex" title="Selecionar as receitas deste grupo">
+                                        className="cursor-pointer text-gray-300 hover:text-mcsystem-500 inline-flex" title="Selecionar os lançamentos deste grupo">
                                         {todosSel ? <CheckSquare size={15} className="text-mcsystem-500" /> : <Square size={15} />}
                                       </div>
                                     </td>
-                                    <td className="tabular-nums">{dt(datas[0])}</td>
-                                    <td colSpan={3} className="overflow-hidden">
+                                    <td className="tabular-nums">{porDia ? '' : dt(datas[0])}</td>
+                                    <td className="overflow-hidden">
                                       <div className="flex items-center gap-2 min-w-0">
                                         <span className="flex-shrink-0 inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full bg-mcsystem-100 text-mcsystem-700 text-[11px] font-bold tabular-nums">{g.rows.length}</span>
                                         <span className="font-semibold text-gray-900 truncate" title={g.nome}>{g.nome}</span>
-                                        <span className="text-gray-500 truncate">{g.tarifa ? 'taxas do dia' : `receitas de ${clientes} cliente${clientes === 1 ? '' : 's'}`}</span>
+                                        {g.tarifa && (
+                                          <span className="text-gray-500 truncate" title={resumoTarifas(g.rows).map(t => `${t.tipo}: ${t.n} (${fmtG(t.total)})`).join('\n')}>
+                                            {resumoTarifas(g.rows).map(t => `${t.tipo} ${t.n}`).join(' · ')}
+                                          </span>
+                                        )}
                                       </div>
                                     </td>
+                                    <td className="overflow-hidden"><div className="truncate text-gray-600">{g.tarifa ? 'Asaas' : `${clientes} cliente${clientes === 1 ? '' : 's'}`}</div></td>
+                                    <td className="overflow-hidden"><div className="truncate text-gray-600">{(() => {
+                                      const cats = new Set(g.rows.map(r => chartOfAccounts.find(c => c.id === r.rubricId)?.rubricName || r.category || ''));
+                                      return cats.size === 1 ? [...cats][0] : `${cats.size} categorias`;
+                                    })()}</div></td>
                                     <td>
                                       <span className="inline-flex items-center gap-1.5 text-[13px]">
                                         <span className={`h-2 w-2 rounded-full ${todosPagos ? 'bg-green-500' : 'bg-yellow-400'}`} />
@@ -2730,11 +2784,11 @@ const newRecords: FinancialRecord[] = [];
                                       </span>
                                     </td>
                                     <td className={`text-right tabular-nums font-semibold ${total < 0 ? 'text-red-600' : 'text-green-700'}`}>{total < 0 ? '−' : ''}{fmtG(total)}</td>
-                                    {(() => { const real = saldoAte(datas[datas.length - 1] || ''); return (
+                                    {porDia ? <td /> : (() => { const real = saldoAte(datas[datas.length - 1] || ''); return (
                                     <td className={`text-right tabular-nums font-medium ${real < 0 ? 'text-red-600' : 'text-gray-800'}`}>{real < 0 ? '−' : ''}{fmtG(real)}</td>); })()}
-                                    {mostrarPrevisto && (() => { const atr = atrasoAte(datas[datas.length - 1] || ''); return <td className={`text-right tabular-nums ${atr < 0 ? 'text-red-500' : atr > 0 ? 'text-amber-600' : 'text-gray-300'}`}>{atr ? `${atr < 0 ? '−' : ''}${fmtG(atr)}` : '—'}</td>; })()}
+                                    {mostrarPrevisto && (porDia ? <td /> : (() => { const atr = atrasoAte(datas[datas.length - 1] || ''); return <td className={`text-right tabular-nums ${atr < 0 ? 'text-red-500' : atr > 0 ? 'text-amber-600' : 'text-gray-300'}`}>{atr ? `${atr < 0 ? '−' : ''}${fmtG(atr)}` : '—'}</td>; })())}
                                     <td className="text-center" onClick={e => e.stopPropagation()}>
-                                      <button type="button" onClick={alternar} aria-label={aberto ? 'Fechar grupo' : 'Abrir grupo'} title={aberto ? 'Fechar' : 'Ver as receitas'}
+                                      <button type="button" onClick={alternar} aria-label={aberto ? 'Fechar grupo' : 'Abrir grupo'} title={aberto ? 'Fechar' : g.tarifa ? 'Ver as taxas' : 'Ver as receitas'}
                                         className="p-1 rounded text-gray-500 hover:text-mcsystem-700 hover:bg-mcsystem-50">
                                         <ChevronDown size={16} className={`transition-transform ${aberto ? 'rotate-180' : ''}`} />
                                       </button>
@@ -3039,6 +3093,20 @@ const newRecords: FinancialRecord[] = [];
         {activeTab === 'COA' && renderCOA()}
         {activeTab === 'VALIDATION' && renderTransactionTable(undefined, true)}
 
+        {conciliacaoAberta && (
+          <ConciliacaoAsaas
+            onFechar={() => setConciliacaoAberta(false)}
+            records={records}
+            setRecords={setRecords}
+            chartOfAccounts={chartOfAccounts}
+            banks={banks}
+            suppliers={suppliers}
+            companies={companies}
+            onBuscar={buscarAsaas}
+            buscando={buscandoAsaas}
+            erroBusca={erroBuscaAsaas}
+          />
+        )}
         {billTarget && (
           <PayRecordModal
             record={billTarget}

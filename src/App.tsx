@@ -95,6 +95,28 @@ const HelpModal: React.FC<HelpModalProps> = ({ title, onClose, children }) => (
 );
 
 
+/**
+ * Lê uma tabela inteira da empresa, em páginas de 1000. Ordena sempre (por id
+ * quando não há outra ordem): sem ORDER BY o banco pode devolver as páginas em
+ * ordens diferentes, e aí linhas somem ou aparecem duas vezes.
+ */
+async function lerTabela(table: string, tenantId?: string | null, orderBy = 'id') {
+  let allData: any[] = [];
+  const pageSize = 1000;
+  for (let from = 0; ; from += pageSize) {
+    let query = supabase.from(table).select('*');
+    if (tenantId) query = query.eq('tenant_id', tenantId);
+    const { data, error } = await query.order(orderBy).range(from, from + pageSize - 1);
+    if (error) {
+      console.error(`Error fetching ${table}:`, error);
+      return { data: allData, error };
+    }
+    allData = allData.concat(data || []);
+    if (!data || data.length < pageSize) break;
+  }
+  return { data: allData, error: null };
+}
+
 const App: React.FC = () => {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
@@ -296,47 +318,7 @@ const App: React.FC = () => {
         return;
       }
 
-      // Helper to fetch ALL records with automatic pagination (no limits)
-      const queryWithTenant = async (table: string, orderBy?: string) => {
-        let allData: any[] = [];
-        let from = 0;
-        const pageSize = 1000;
-        let hasMore = true;
-
-        while (hasMore) {
-          let query = supabase.from(table).select('*', { count: 'exact' });
-          if (effectiveTenantId) {
-            query = query.eq('tenant_id', effectiveTenantId);
-          }
-          if (orderBy) {
-            query = query.order(orderBy);
-          }
-          query = query.range(from, from + pageSize - 1);
-
-          const { data, error, count } = await query;
-
-          if (error) {
-            console.error(`Error fetching ${table}:`, error);
-            return { data: allData, error };
-          }
-
-          if (data && data.length > 0) {
-            allData = allData.concat(data);
-            from += pageSize;
-
-            // Check if we've fetched all records
-            if (count !== null && allData.length >= count) {
-              hasMore = false;
-            } else if (data.length < pageSize) {
-              hasMore = false;
-            }
-          } else {
-            hasMore = false;
-          }
-        }
-
-        return { data: allData, error: null };
-      };
+      const queryWithTenant = (table: string, orderBy?: string) => lerTabela(table, effectiveTenantId, orderBy);
 
       const responses = await Promise.all([
         queryWithTenant('clients'),
@@ -401,6 +383,18 @@ const App: React.FC = () => {
     } finally {
       setLoading(false);
     }
+  };
+
+  /**
+   * Relê só lançamentos e contas — o que muda quando o extrato do Asaas entra.
+   * Falha na leitura mantém o que já está na tela.
+   */
+  const recarregarFinanceiro = async () => {
+    if (!user || user.id.startsWith('u')) return;
+    const tenantId = (user.is_super_admin && impersonatedTenantId) ? impersonatedTenantId : user.tenant_id;
+    const [fin, contas] = await Promise.all([lerTabela('financial_records', tenantId), lerTabela('banks', tenantId)]);
+    if (!fin.error) setFinanceRecords(fin.data);
+    if (!contas.error) setBanks(contas.data);
   };
 
   const signOut = async () => {
@@ -607,6 +601,7 @@ const handleAddUser = async (newUser: User) => {
             suppliers={suppliers}
             subscriptions={subscriptions}
             currentUser={user}
+            onRecarregar={recarregarFinanceiro}
           />
         ) : <AccessDenied />;
 

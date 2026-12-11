@@ -17,6 +17,7 @@ import { CalendarClock, Info, Layers, TrendingDown, TrendingUp, Users, Wallet } 
 import { ChartOfAccount, Company, FinancialRecord, Product, Subscription } from '../types';
 import { isProjected, projectSubscriptions } from '../lib/subscriptionProjection';
 import { abateDespesa, rubricasDeDespesa } from '../lib/abateDespesa';
+import { RepassesMdt } from './RepassesMdt';
 
 interface SystemsReportProps {
   records: FinancialRecord[];
@@ -296,6 +297,8 @@ export const SystemsReport: React.FC<SystemsReportProps> = ({
           </span>
         </div>
       </div>
+
+      {ehMDT && <RepassesMdt records={records} />}
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <div className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden">

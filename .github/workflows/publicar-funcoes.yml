@@ -27,7 +27,7 @@ jobs:
     env:
       SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
       PROJECT_REF: ajdqvacuudavitiehopy
-      TODAS: asaas-proxy asaas-webhook asaas-sync asaas-transfer-approval alerts-generate
+      TODAS: asaas-proxy asaas-webhook asaas-sync asaas-transfer-approval alerts-generate kaivaa-repasses
       EVENTO: ${{ github.event_name }}
       PEDIDAS: ${{ inputs.funcoes }}
       ANTES: ${{ github.event.before }}

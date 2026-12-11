@@ -55,7 +55,8 @@ Deno.serve(async (req) => {
 
     const res = await fetch(`${KAIVAA_URL}/rest/v1/rpc/repasses_para_ancora`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', apikey: KAIVAA_ANON_KEY, Authorization: `Bearer ${KAIVAA_ANON_KEY}` },
+      // Só o apikey: a chave publishable não é JWT e não vai em Authorization.
+      headers: { 'Content-Type': 'application/json', apikey: KAIVAA_ANON_KEY },
       body: JSON.stringify({ p_token: KAIVAA_REPASSES_TOKEN }),
     });
     const data = await res.json().catch(() => null);

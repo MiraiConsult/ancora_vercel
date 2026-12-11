@@ -160,6 +160,14 @@ export async function carregarClassificacao(admin: any, tenantId: string): Promi
   const manualByPayment = new Map<string, any>();
   (manualRows || []).forEach((r: any) => manualByPayment.set(r.asaas_payment_id, r));
 
+  // Cobranças com data mudada na mão (pagamento que vale para outro mês): o
+  // sync repete a data gravada, senão voltaria à do Asaas na rodada seguinte.
+  const { data: datasManuais } = await admin.from('financial_records')
+    .select('asaas_payment_id, dueDate, competenceDate')
+    .eq('tenant_id', tenantId).eq('data_manual', true).not('asaas_payment_id', 'is', null);
+  const dataManualByPayment = new Map<string, any>();
+  (datasManuais || []).forEach((r: any) => dataManualByPayment.set(r.asaas_payment_id, r));
+
   const { data: ignoradosRows } = await admin.from('asaas_ignored')
     .select('asaas_id').eq('tenant_id', tenantId);
   const idsIgnorados = new Set<string>((ignoradosRows || []).map((r: any) => r.asaas_id));
@@ -199,6 +207,8 @@ export async function carregarClassificacao(admin: any, tenantId: string): Promi
         ? { id: rubricaRepasse.id, name: rubricaRepasse.rubricName }
         : rubricForProduct(productId);
 
+    const dataManual = dataManualByPayment.get(p.id);
+
     return {
       id: `fa${p.id}`,
       tenant_id: tenantId,
@@ -206,8 +216,8 @@ export async function carregarClassificacao(admin: any, tenantId: string): Promi
       amount,
       type: 'Receita',
       status: mapStatus(p.status),
-      dueDate: p.dueDate,
-      competenceDate: p.dueDate,
+      dueDate: dataManual?.dueDate || p.dueDate,
+      competenceDate: dataManual?.competenceDate || dataManual?.dueDate || p.dueDate,
       // Visão de caixa: vale o dia em que o dinheiro cai na conta. No cartão o
       // crédito vem dias (ou meses) depois do pagamento; sem data de crédito,
       // fica a do pagamento. Não mexe no DRE, que usa a data do lançamento.

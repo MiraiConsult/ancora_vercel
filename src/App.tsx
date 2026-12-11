@@ -54,6 +54,7 @@ import { SystemsReport } from './components/SystemsReport';
 import { ListsModule } from './components/ListsModule';
 import { DataExportModule } from './components/DataExportModule';
 import { TenantSelector } from './components/TenantSelector';
+import { PortaoTermos } from './components/PortaoTermos';
 import { AuthCallback } from './components/AuthCallback';
 import { User, RevenueType, Bank, Company, FinancialRecord, Tenant, SystemNotification, ChartOfAccount, GeneralNote, Product, Subscription, Supplier } from './types';
 import { ShieldAlert, Wifi, WifiOff, AlertTriangle, HelpCircle, X, Database, Building2, Menu } from 'lucide-react';
@@ -792,12 +793,20 @@ const handleAddUser = async (newUser: User) => {
     return <AuthCallback supabase={supabase} />;
   }
 
+  // Termos de Uso: depois do login, antes da escolha e do uso da empresa.
+  const portao = (telas: React.ReactNode) => (
+    <PortaoTermos supabase={supabase} schema="public" userId={user.id} nome={user.name}
+      sistema="ancora" cor="#3c8d10">
+      {telas}
+    </PortaoTermos>
+  );
+
   // Se é super admin e deve mostrar seletor de tenant
   if (isSuperAdmin && showTenantSelector) {
-    return <TenantSelector onSelectTenant={handleSelectTenant} currentTenantId={impersonatedTenantId || undefined} />;
+    return portao(<TenantSelector onSelectTenant={handleSelectTenant} currentTenantId={impersonatedTenantId || undefined} />);
   }
 
-  return (
+  return portao(
     <>
       <div className="flex min-h-screen bg-mcsystem-50 font-sans text-mirai-ink">
         {/* Banner de Impersonação */}

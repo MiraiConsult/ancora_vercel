@@ -4,7 +4,7 @@ import {
   ResponsiveContainer, ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend,
   BarChart, LineChart, Cell,
 } from 'recharts';
-import { ChevronDown, Check, ArrowUp, ArrowDown, X, ExternalLink } from 'lucide-react';
+import { ChevronDown, Check, ArrowUp, ArrowDown, X, ExternalLink, ChevronRight } from 'lucide-react';
 import { ClientMovement } from './ClientMovement';
 import { computeMovement, MOVEMENT_SCOPES, normName, shiftMes, SystemOverride } from '../lib/clientMovement';
 import { supabase } from '../lib/supabaseClient';
@@ -817,6 +817,8 @@ const DrillModal: React.FC<{ title: string; rows: DrillRow[]; onClose: () => voi
   const [tab, setTab] = useState<'CHART' | 'LIST'>('CHART');
   /** Produto clicado no gráfico: abre a tabela de clientes ao lado. */
   const [produtoSel, setProdutoSel] = useState<string | null>(null);
+  /** Cliente clicado na tabela do produto: abre as cobranças dele. */
+  const [clienteSel, setClienteSel] = useState<string | null>(null);
   /** Mês clicado na evolução mensal: lista as linhas dele logo abaixo. */
   const [mesSel, setMesSel] = useState<string | null>(null);
   const total = rows.reduce((s, r) => s + r.value, 0);
@@ -861,18 +863,23 @@ const DrillModal: React.FC<{ title: string; rows: DrillRow[]; onClose: () => voi
   // Clientes do produto clicado, do maior valor para o menor
   const clientesDoProduto = useMemo(() => {
     if (!produtoSel) return [];
-    const m = new Map<string, { value: number; n: number }>();
+    const m = new Map<string, { value: number; n: number; linhas: { r: DrillRow; parte: number }[] }>();
     rows.forEach(r => {
       const parte = rowParts(r).filter(p => p.tag === produtoSel).reduce((s, p) => s + p.value, 0);
       if (!rowParts(r).some(p => p.tag === produtoSel)) return;
       const k = r.sub || 'Sem cliente';
-      const c = m.get(k) || { value: 0, n: 0 };
+      const c = m.get(k) || { value: 0, n: 0, linhas: [] as { r: DrillRow; parte: number }[] };
       c.value += parte; c.n += 1;
+      c.linhas.push({ r, parte });
       m.set(k, c);
     });
-    return Array.from(m.entries()).map(([name, c]) => ({ name, ...c }))
-      .sort((a, b) => Math.abs(b.value) - Math.abs(a.value));
+    return Array.from(m.entries()).map(([name, c]) => ({
+      name, ...c,
+      linhas: c.linhas.sort((a, b) => (a.r.date || '').localeCompare(b.r.date || '')),
+    })).sort((a, b) => Math.abs(b.value) - Math.abs(a.value));
   }, [rows, produtoSel]);
+
+  useEffect(() => { setClienteSel(null); }, [produtoSel]);
 
   const hasMonth = !semMeses && byMonth.length > 1;
   const hasTag = byTag.length > 1;
@@ -1015,20 +1022,43 @@ const DrillModal: React.FC<{ title: string; rows: DrillRow[]; onClose: () => voi
                       <button onClick={() => setProdutoSel(null)} title="Fechar"
                         className="p-1 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-md"><X size={14} /></button>
                     </div>
-                    <div className="max-h-56 overflow-y-auto border border-gray-100 rounded-xl">
+                    <div className="max-h-72 overflow-y-auto border border-gray-100 rounded-xl">
                       <table className="w-full text-sm">
                         <tbody className="divide-y divide-gray-100">
-                          {clientesDoProduto.map(c => (
-                            <tr key={c.name} className="hover:bg-gray-50">
-                              <td className="px-3 py-2 text-gray-800">
-                                {c.name}
-                                {c.n > 1 && <span className="ml-1.5 text-[11px] text-gray-400">{c.n} lanç.</span>}
-                              </td>
-                              <td className={`px-3 py-2 text-right tabular-nums font-semibold whitespace-nowrap ${c.value < 0 ? 'text-red-600' : 'text-gray-900'}`}>
-                                {brlExact(c.value)}
-                              </td>
-                            </tr>
-                          ))}
+                          {clientesDoProduto.map(c => {
+                            const aberto = clienteSel === c.name;
+                            return (
+                              <React.Fragment key={c.name}>
+                                <tr onClick={() => setClienteSel(aberto ? null : c.name)}
+                                  className={`cursor-pointer ${aberto ? 'bg-gray-50' : 'hover:bg-gray-50'}`}>
+                                  <td className="px-3 py-2 text-gray-800">
+                                    <span className="inline-flex items-center gap-1">
+                                      <ChevronRight size={13} className={`text-gray-400 transition-transform ${aberto ? 'rotate-90' : ''}`} />
+                                      {c.name}
+                                    </span>
+                                    {c.n > 1 && <span className="ml-1.5 text-[11px] text-gray-400">{c.n} lanç.</span>}
+                                  </td>
+                                  <td className={`px-3 py-2 text-right tabular-nums font-semibold whitespace-nowrap ${c.value < 0 ? 'text-red-600' : 'text-gray-900'}`}>
+                                    {brlExact(c.value)}
+                                  </td>
+                                </tr>
+                                {aberto && c.linhas.map(({ r, parte }) => (
+                                  <tr key={`${c.name}-${r.id}`} className="bg-gray-50/60">
+                                    <td className="pl-8 pr-3 py-1.5">
+                                      <div className="text-xs text-gray-700 truncate max-w-[16rem]" title={r.label}>{r.label}</div>
+                                      <div className="text-[11px] text-gray-400 flex items-center gap-2 mt-0.5">
+                                        {fmtDate(r.date)}
+                                        {statusChip(r.status)}
+                                      </div>
+                                    </td>
+                                    <td className={`px-3 py-1.5 text-right text-xs tabular-nums whitespace-nowrap ${parte < 0 ? 'text-red-600' : 'text-gray-700'}`}>
+                                      {brlExact(parte)}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </React.Fragment>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>

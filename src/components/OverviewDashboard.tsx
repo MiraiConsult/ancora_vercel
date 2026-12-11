@@ -4,7 +4,8 @@ import {
   ResponsiveContainer, ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend,
   BarChart, LineChart, Cell,
 } from 'recharts';
-import { ChevronDown, Check, ArrowUp, ArrowDown, X, ExternalLink, ChevronRight } from 'lucide-react';
+import { ChevronDown, Check, ArrowUp, ArrowDown, X, ExternalLink, ChevronRight, QrCode } from 'lucide-react';
+import { ChargeShareModal } from './ChargeShareModal';
 import { ClientMovement } from './ClientMovement';
 import { computeMovement, MOVEMENT_SCOPES, normName, shiftMes, SystemOverride } from '../lib/clientMovement';
 import { supabase } from '../lib/supabaseClient';
@@ -457,6 +458,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({ records, p
     date: dataDoLancamento(r),
     value: r.amount >= 0 && !abateDespesa(r, rubricasDespesa) ? incomeUnderFilter(r) : r.amount,
     status: r.status as string,
+    record: r,
   });
   const incomeRows = (extra?: (r: FinancialRecord) => boolean) =>
     validRecords.filter(r => r.amount >= 0 && !abateDespesa(r, rubricasDespesa) && inPeriod(r) && incomeUnderFilter(r) !== 0 && (!extra || extra(r)))
@@ -798,6 +800,8 @@ interface DrillRow {
   date?: string;
   value: number;
   status?: string;
+  /** Lançamento de origem — com ele a linha abre boleto, PIX e link do Asaas. */
+  record?: FinancialRecord;
 }
 
 /** Produto → valor da linha; linha dividida conta em cada produto pela sua parte. */
@@ -821,6 +825,15 @@ const DrillModal: React.FC<{ title: string; rows: DrillRow[]; onClose: () => voi
   const [clienteSel, setClienteSel] = useState<string | null>(null);
   /** Mês clicado na evolução mensal: lista as linhas dele logo abaixo. */
   const [mesSel, setMesSel] = useState<string | null>(null);
+  /** Cobrança aberta para pegar link, PIX e boleto e mandar ao cliente. */
+  const [shareRow, setShareRow] = useState<DrillRow | null>(null);
+  const shareBtn = (r: DrillRow) => r.record?.asaas_payment_id ? (
+    <button onClick={e => { e.stopPropagation(); setShareRow(r); }}
+      title="Link, PIX e boleto para mandar ao cliente"
+      className="p-1.5 rounded-md text-gray-400 hover:text-mcsystem-600 hover:bg-mcsystem-50 inline-flex align-middle">
+      <QrCode size={14} />
+    </button>
+  ) : null;
   const total = rows.reduce((s, r) => s + r.value, 0);
 
   useEffect(() => {
@@ -886,6 +899,7 @@ const DrillModal: React.FC<{ title: string; rows: DrillRow[]; onClose: () => voi
   const hasCharts = hasMonth || hasTag;
 
   return (
+    <>
     <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[200] flex items-center justify-center p-4" onClick={onClose}>
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[88vh] flex flex-col animate-in fade-in zoom-in-95 duration-150"
         onClick={e => e.stopPropagation()}>
@@ -971,6 +985,7 @@ const DrillModal: React.FC<{ title: string; rows: DrillRow[]; onClose: () => voi
                                   )}
                                 </td>
                                 <td className="px-4 py-2 w-24">{statusChip(r.status)}</td>
+                                <td className="px-1 py-2 w-8">{shareBtn(r)}</td>
                                 <td className={`px-4 py-2 text-right tabular-nums font-semibold whitespace-nowrap ${r.value < 0 ? 'text-red-600' : 'text-gray-900'}`}>
                                   {brlExact(r.value)}
                                 </td>
@@ -1052,6 +1067,7 @@ const DrillModal: React.FC<{ title: string; rows: DrillRow[]; onClose: () => voi
                                       </div>
                                     </td>
                                     <td className={`px-3 py-1.5 text-right text-xs tabular-nums whitespace-nowrap ${parte < 0 ? 'text-red-600' : 'text-gray-700'}`}>
+                                      {shareBtn(r)}
                                       {brlExact(parte)}
                                     </td>
                                   </tr>
@@ -1101,6 +1117,7 @@ const DrillModal: React.FC<{ title: string; rows: DrillRow[]; onClose: () => voi
                     </td>
                     <td className="px-3 py-3 text-gray-500 text-xs whitespace-nowrap">{fmtDate(r.date)}</td>
                     <td className="px-3 py-3">{statusChip(r.status)}</td>
+                    <td className="px-1 py-3 w-8">{shareBtn(r)}</td>
                     <td className={`px-6 py-3 text-right font-semibold tabular-nums whitespace-nowrap ${r.value < 0 ? 'text-red-600' : 'text-gray-900'}`}>
                       {brlExact(r.value)}
                     </td>
@@ -1112,6 +1129,15 @@ const DrillModal: React.FC<{ title: string; rows: DrillRow[]; onClose: () => voi
         </div>
       </div>
     </div>
+    {/* Fora do overlay: lá dentro, clicar no modal de envio fecharia o detalhe. */}
+    {shareRow?.record && (
+      <ChargeShareModal
+        charge={shareRow.record}
+        clientName={shareRow.sub || 'cliente'}
+        onClose={() => setShareRow(null)}
+      />
+    )}
+    </>
   );
 };
 

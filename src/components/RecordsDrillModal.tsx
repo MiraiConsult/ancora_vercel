@@ -10,10 +10,11 @@
 
 import React, { useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { ArrowDown, ArrowUp, ArrowUpDown, CalendarClock, Download, List, Pencil, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, CalendarClock, Download, List, Pencil, QrCode, X } from 'lucide-react';
 import { ChartOfAccount, Company, FinancialRecord, Product, RevenueType, Supplier, TransactionStatus } from '../types';
 import { isProjected } from '../lib/subscriptionProjection';
 import { dataDoLancamento } from '../lib/dataLancamento';
+import { ChargeShareModal } from './ChargeShareModal';
 
 interface RecordsDrillModalProps {
   open: boolean;
@@ -78,6 +79,8 @@ export const RecordsDrillModal: React.FC<RecordsDrillModalProps> = ({
   focusRubricIds, focusProductIds, focusRevenueTypeIds, onEditProduct, onEditRecord,
 }) => {
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: 'dueDate', dir: 1 });
+  /** Cobrança aberta para pegar link, PIX e boleto e mandar ao cliente. */
+  const [shareCharge, setShareCharge] = useState<FinancialRecord | null>(null);
   /**
    * A lista é um retrato tirado no clique — atualizar os lançamentos lá fora
    * não a reescreve. Guardar aqui o que foi trocado mantém o select mostrando
@@ -193,6 +196,9 @@ export const RecordsDrillModal: React.FC<RecordsDrillModalProps> = ({
   }, [records, sort, focusRubricIds, focusProductIds, focusRevenueTypeIds,
       companies, suppliers, products, chartOfAccounts, revenueTypes]);
 
+  /** Coluna de ações: edição (quando a tela permite) e envio da cobrança do Asaas. */
+  const podeEnviar = (r: FinancialRecord) => !!r.asaas_payment_id && !isProjected(r);
+  const temAcoes = !!onEditRecord || linhas.some(x => podeEnviar(x.r));
   const total = linhas.reduce((s, x) => s + x.amount, 0);
   const previsto = linhas.filter(x => isProjected(x.r)).reduce((s, x) => s + x.amount, 0);
   /** Linhas podem ser mais que lançamentos: um rateado ocupa várias. */
@@ -229,6 +235,7 @@ export const RecordsDrillModal: React.FC<RecordsDrillModalProps> = ({
   );
 
   return (
+    <>
     <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-[90] p-4" onClick={onClose}>
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-6xl max-h-[85vh] flex flex-col" onClick={e => e.stopPropagation()}>
         <div className="bg-gray-50 px-6 py-4 border-b border-gray-100 flex justify-between items-center gap-4 rounded-t-2xl">
@@ -265,7 +272,7 @@ export const RecordsDrillModal: React.FC<RecordsDrillModalProps> = ({
                   <Th k="status">Status</Th>
                   <th className="px-4 py-2.5 font-semibold text-left">Origem</th>
                   <Th k="amount" align="text-right">Valor</Th>
-                  {onEditRecord && <th className="px-2 py-2.5 w-10" />}
+                  {temAcoes && <th className="px-2 py-2.5 w-20" />}
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
@@ -324,9 +331,18 @@ export const RecordsDrillModal: React.FC<RecordsDrillModalProps> = ({
                     <td className={`px-4 py-2.5 text-right font-semibold tabular-nums whitespace-nowrap ${amount >= 0 ? 'text-green-700' : 'text-red-600'}`}>
                       {brl(amount)}
                     </td>
-                    {onEditRecord && (
-                      <td className="px-2 py-2.5 text-center">
-                        {!isProjected(r) && (
+                    {temAcoes && (
+                      <td className="px-2 py-2.5 text-center whitespace-nowrap">
+                        {podeEnviar(r) && (
+                          <button
+                            onClick={() => setShareCharge(r)}
+                            title="Link, PIX e boleto para mandar ao cliente"
+                            className="p-1.5 rounded-md text-gray-400 hover:text-mcsystem-600 hover:bg-mcsystem-50"
+                          >
+                            <QrCode size={14} />
+                          </button>
+                        )}
+                        {onEditRecord && !isProjected(r) && (
                           <button
                             onClick={() => onEditRecord(r)}
                             title="Editar lançamento"
@@ -348,11 +364,11 @@ export const RecordsDrillModal: React.FC<RecordsDrillModalProps> = ({
                     {previsto !== 0 && <span className="ml-2 font-normal text-xs text-blue-600">inclui {brl(previsto)} de renovações previstas</span>}
                   </td>
                   <td className={`px-4 py-3 text-right tabular-nums ${total >= 0 ? 'text-green-700' : 'text-red-600'}`}>{brl(total)}</td>
-                  {onEditRecord && <td />}
+                  {temAcoes && <td />}
                 </tr>
                 {divergente && (
                   <tr className="text-[11px] text-gray-500">
-                    <td className="px-4 pb-3" colSpan={onEditRecord ? 9 : 8}>
+                    <td className="px-4 pb-3" colSpan={temAcoes ? 9 : 8}>
                       O número clicado é {brl(expectedTotal!)} e a lista soma {brl(total)}. A diferença costuma ser
                       rateio por produto, que divide o valor sem dividir o lançamento.
                     </td>
@@ -364,5 +380,14 @@ export const RecordsDrillModal: React.FC<RecordsDrillModalProps> = ({
         </div>
       </div>
     </div>
+    {/* Fora do overlay: lá dentro, clicar no modal de envio fecharia o detalhe. */}
+    {shareCharge && (
+      <ChargeShareModal
+        charge={shareCharge}
+        clientName={partyOf(shareCharge)}
+        onClose={() => setShareCharge(null)}
+      />
+    )}
+    </>
   );
 };

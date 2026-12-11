@@ -18,6 +18,7 @@ import { ChartOfAccount, Company, FinancialRecord, Product, Subscription } from 
 import { isProjected, projectSubscriptions } from '../lib/subscriptionProjection';
 import { abateDespesa, rubricasDeDespesa } from '../lib/abateDespesa';
 import { RepassesMdt } from './RepassesMdt';
+import { UsoIaAnthropic } from './UsoIaAnthropic';
 
 interface SystemsReportProps {
   records: FinancialRecord[];
@@ -299,6 +300,8 @@ export const SystemsReport: React.FC<SystemsReportProps> = ({
       </div>
 
       {ehMDT && <RepassesMdt records={records} />}
+
+      <UsoIaAnthropic />
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <div className="bg-white rounded-xl border border-gray-200 shadow-sm overflow-hidden">

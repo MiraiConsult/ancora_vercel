@@ -11,7 +11,7 @@
     "lint": "tsc --noEmit",
     "test": "vitest run",
     "check": "tsc --noEmit && vitest run",
-    "check:funcoes": "esbuild supabase/functions/asaas-proxy/index.ts supabase/functions/asaas-webhook/index.ts supabase/functions/asaas-sync/index.ts supabase/functions/asaas-transfer-approval/index.ts supabase/functions/alerts-generate/index.ts supabase/functions/kaivaa-repasses/index.ts supabase/functions/_shared/cobrancaAsaas.ts supabase/functions/_shared/pagamentos.ts --log-level=error --outdir=node_modules/.cache/funcoes"
+    "check:funcoes": "esbuild supabase/functions/asaas-proxy/index.ts supabase/functions/asaas-webhook/index.ts supabase/functions/asaas-sync/index.ts supabase/functions/asaas-transfer-approval/index.ts supabase/functions/alerts-generate/index.ts supabase/functions/kaivaa-repasses/index.ts supabase/functions/uso-anthropic/index.ts supabase/functions/_shared/cobrancaAsaas.ts supabase/functions/_shared/pagamentos.ts supabase/functions/_shared/usoIa.ts --log-level=error --outdir=node_modules/.cache/funcoes"
   },
   "dependencies": {
     "@google/genai": "^1.30.0",

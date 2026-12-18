@@ -85,6 +85,8 @@ export interface Company {
   notes?: CompanyNote[];
   responsible_users?: string[];  // IDs dos usuários responsáveis
   asaas_customer_id?: string;    // vínculo com o customer no Asaas
+  /** A conta deste cliente no Kaivaa: a cobrança atrasada do produto Kaivaa bloqueia a conta lá. */
+  kaivaa_tenant_id?: string | null;
 }
 
 /** Dados de destino do pagamento, guardados no próprio lançamento. */

@@ -129,6 +129,13 @@ export const CompaniesModule: React.FC<CompaniesModuleProps> = ({
   const [formData, setFormData] = useState<Partial<Company>>({ name: '', cnpj: '', segment: '', location: '', status: 'Prospect' });
   const [buscandoCnpj, setBuscandoCnpj] = useState(false);
   const [cnpjMsg, setCnpjMsg] = useState('');
+  // As contas do Kaivaa, que o próprio Kaivaa manda a cada 10 min (kaivaa_sincronizar).
+  const [kaivaaContas, setKaivaaContas] = useState<{ id: string; nome: string }[]>([]);
+  useEffect(() => {
+    if (!isModalOpen || isMockUser || kaivaaContas.length) return;
+    supabase.from('kaivaa_contas').select('id, nome').order('nome')
+      .then(({ data }) => setKaivaaContas((data as { id: string; nome: string }[]) || []));
+  }, [isModalOpen]);
 
   /** Puxa da Receita e preenche o que estiver vazio — nada digitado se perde. */
   const buscarCnpjCliente = async (doc: string) => {
@@ -434,6 +441,7 @@ export const CompaniesModule: React.FC<CompaniesModuleProps> = ({
           location: formData.location || '',
           status: (formData.status as any) || 'Prospect',
           responsible_users: formData.responsible_users || [],
+          kaivaa_tenant_id: formData.kaivaa_tenant_id || null,
       };
 
       let updatedCompany: Company;
@@ -1269,6 +1277,16 @@ export const CompaniesModule: React.FC<CompaniesModuleProps> = ({
                     <option value="Churned">Churned</option>
                 </select>
               </div>
+<div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Conta no Kaivaa</label>
+                <select className="w-full px-3 py-2 border border-gray-300 rounded focus:ring-1 focus:ring-mcsystem-500 outline-none bg-white"
+                    value={formData.kaivaa_tenant_id || ''} onChange={e => setFormData({...formData, kaivaa_tenant_id: e.target.value || null})}>
+                    <option value="">Nenhuma</option>
+                    {kaivaaContas.map(k => <option key={k.id} value={k.id}>{k.nome}</option>)}
+                </select>
+                <p className="text-xs text-gray-400 mt-1">Cobrança atrasada do produto Kaivaa avisa a conta e, a partir do 5º dia, bloqueia.</p>
+              </div>
+
               
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-2">Responsáveis</label>

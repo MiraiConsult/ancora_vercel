@@ -117,6 +117,8 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
   subscriptions, setSubscriptions, revenueTypes, currentUser, onRefresh,
 }) => {
   const [search, setSearch] = useState('');
+  /** Recebimentos (agenda de cobranças) ou Assinaturas: cada uma na sua aba. */
+  const [aba, setAba] = useState<'recebimentos' | 'assinaturas'>('recebimentos');
   const [mostrarInativas, setMostrarInativas] = useState(false);
   const [verProjecao, setVerProjecao] = useState(false);
   const [modal, setModal] = useState<null | 'charge' | 'subscription'>(null);
@@ -209,8 +211,37 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
   const handleDeleteCharges = (rs: FinancialRecord[], onProgress?: (feitos: number, total: number) => void) =>
     pedirExclusao(rs, onProgress);
 
+  /**
+   * Cancelar assinatura. No Asaas, cancelar é remover a assinatura: ele para de
+   * gerar cobranças e ela some da lista (as cobranças já pagas ficam no
+   * histórico). A que é paga por fora existe só aqui: vira "Inativa" e
+   * continua visível em "mostrar encerradas".
+   */
+  const handleCancelSub = async (s: Subscription) => {
+    const quem = `${clientName(s.client_id)} (${formatBRL(s.value)})`;
+    const aviso = s.asaas_id
+      ? `Cancelar a assinatura de ${quem}?\n\nO Asaas para de gerar novas cobranças. As cobranças já pagas continuam no histórico.`
+      : `Cancelar a assinatura de ${quem}?\n\nEla fica como encerrada e sai da projeção.`;
+    if (!window.confirm(aviso)) return;
+    try {
+      if (s.asaas_id) {
+        await asaasDeleteSubscription({ rowId: s.id, subscriptionId: s.asaas_id });
+        setSubscriptions(prev => prev.filter(x => x.id !== s.id));
+      } else {
+        const hoje = todayISO();
+        const { error } = await supabase.from('subscriptions')
+          .update({ status: 'INACTIVE', end_date: hoje }).eq('id', s.id);
+        if (error) throw new Error(error.message);
+        setSubscriptions(prev => prev.map(x => x.id === s.id ? { ...x, status: 'INACTIVE', end_date: hoje } : x));
+      }
+    } catch (e: any) {
+      alert(`Erro ao cancelar assinatura: ${e.message}`);
+    }
+  };
+
+  /** Excluir de vez: só para a assinatura de fora do Asaas que já foi encerrada. */
   const handleDeleteSub = async (s: Subscription) => {
-    if (!window.confirm(`Excluir a assinatura de ${clientName(s.client_id)} (${formatBRL(s.value)})?\nIsso também remove no Asaas.`)) return;
+    if (!window.confirm(`Excluir de vez a assinatura encerrada de ${clientName(s.client_id)} (${formatBRL(s.value)})?`)) return;
     try {
       await asaasDeleteSubscription({ rowId: s.id, subscriptionId: s.asaas_id });
       setSubscriptions(prev => prev.filter(x => x.id !== s.id));
@@ -405,8 +436,19 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
         </div>
       </div>
 
-      {/* Filtro de produto (vale para a tela inteira) */}
+      {/* Abas + filtro de produto (vale para a tela inteira) */}
       <div className="flex flex-wrap items-center gap-2">
+        <div className="inline-flex bg-white border border-gray-200 rounded-xl p-1 shadow-sm">
+          {([
+            { id: 'recebimentos', label: 'Recebimentos', icon: <CalendarClock size={16} /> },
+            { id: 'assinaturas', label: `Assinaturas (${subscriptions.filter(x => (x.status || 'ACTIVE').toUpperCase() === 'ACTIVE').length})`, icon: <Repeat size={16} /> },
+          ] as const).map(t => (
+            <button key={t.id} onClick={() => setAba(t.id)}
+              className={`px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-2 transition-colors ${aba === t.id ? 'bg-mcsystem-900 text-white' : 'text-gray-600 hover:bg-gray-50'}`}>
+              {t.icon}{t.label}
+            </button>
+          ))}
+        </div>
         <label className="ml-auto flex items-center gap-2 text-sm text-gray-600">
           <span className="hidden sm:inline">Produto</span>
           <select value={productFilter} onChange={e => { setProductFilter(e.target.value); setExpanded(new Set()); }}
@@ -419,13 +461,28 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
         </label>
       </div>
 
-      {/* Content */}
+      {/* Recebimentos: agenda de cobranças */}
+      {aba === 'recebimentos' && (
       <ReceivablesAgenda records={financeRecords.filter(r => casaProduto(idsDoLancamento(r)))} companies={companies} products={products}
         onEditCharge={setEditCharge} onDeleteCharge={handleDeleteCharge} onDeleteCharges={handleDeleteCharges}
         search={search} onSearchChange={setSearch} />
+      )}
 
       {/* Assinaturas: mesma busca da agenda */}
+      {aba === 'assinaturas' && (
       <div className="space-y-3">
+        <div className="relative">
+          <Search size={18} className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400" />
+          <input value={search} onChange={e => setSearch(e.target.value)}
+            placeholder="Buscar assinatura por cliente, descrição ou produto…"
+            className="w-full pl-11 pr-10 py-3 bg-white border border-gray-200 rounded-xl text-sm focus:border-mcsystem-500 outline-none" />
+          {search && (
+            <button onClick={() => setSearch('')} title="Limpar busca"
+              className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-gray-600">
+              <X size={16} />
+            </button>
+          )}
+        </div>
         <div className="flex flex-wrap items-center gap-3">
           <h3 className="font-semibold text-gray-900 flex items-center gap-2">
             <Repeat size={16} className="text-mcsystem-500" />
@@ -437,6 +494,10 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
               mostrar encerradas
             </label>
           )}
+          <button onClick={() => setModal('subscription')}
+            className="ml-auto px-4 py-2 bg-mcsystem-900 text-white rounded-lg text-sm font-semibold hover:bg-mcsystem-800 flex items-center gap-2">
+            <Plus size={16} /> Nova assinatura
+          </button>
         </div>
 
           <BillingList
@@ -448,6 +509,7 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
             statusBadge={statusBadge}
             onEditSub={setEditSub}
             onDeleteSub={handleDeleteSub}
+            onCancelSub={handleCancelSub}
             onEditCharge={setEditCharge}
             onDeleteCharge={handleDeleteCharge}
             onShareCharge={setShareCharge}
@@ -456,6 +518,7 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
             {...sortProps}
           />
       </div>
+      )}
 
       {/* Projeção: o que vai entrar nos próximos meses (fechada por padrão) */}
       <div className="space-y-3">
@@ -636,6 +699,7 @@ interface BillingListProps extends SortProps {
   statusBadge: (s?: string) => React.ReactNode;
   onEditSub: (s: Subscription) => void;
   onDeleteSub: (s: Subscription) => void;
+  onCancelSub: (s: Subscription) => void;
   onEditCharge: (r: FinancialRecord) => void;
   onShareCharge: (r: FinancialRecord) => void;
   onInvoiceSub: (s: Subscription) => void;
@@ -645,7 +709,7 @@ interface BillingListProps extends SortProps {
 
 const BillingList: React.FC<BillingListProps> = ({
   rows, totals, expanded, onToggle, productName, statusBadge,
-  onEditSub, onDeleteSub, onEditCharge, onDeleteCharge, onShareCharge, onInvoiceSub, onInvoiceCharge,
+  onEditSub, onDeleteSub, onCancelSub, onEditCharge, onDeleteCharge, onShareCharge, onInvoiceSub, onInvoiceCharge,
   sortField, sortDir, onSort,
 }) => {
   const sp = { sortField, sortDir, onSort };
@@ -801,13 +865,22 @@ const BillingList: React.FC<BillingListProps> = ({
                           >
                             <Pencil size={16} />
                           </button>
-                          <button
-                            onClick={() => (isSub ? onDeleteSub(s!) : onDeleteCharge(r!))}
-                            className="p-2 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-                            title="Excluir"
-                          >
-                            <Trash2 size={16} />
-                          </button>
+                          {isSub && row.active && (
+                            <button onClick={() => onCancelSub(s!)}
+                              className="p-2 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                              title="Cancelar assinatura">
+                              <X size={16} />
+                            </button>
+                          )}
+                          {(!isSub || (!row.active && !s!.asaas_id)) && (
+                            <button
+                              onClick={() => (isSub ? onDeleteSub(s!) : onDeleteCharge(r!))}
+                              className="p-2 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                              title="Excluir"
+                            >
+                              <Trash2 size={16} />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

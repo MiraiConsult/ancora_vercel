@@ -508,11 +508,14 @@ Deno.serve(async (req: Request) => {
 
     // Assinatura excluída no Asaas ficava ACTIVE aqui e seguia projetando
     // receita. Mesma regra das cobranças: some o que não existe mais lá.
+    // A cancelada pelo sistema (INACTIVE) fica, como histórico.
     if (allSubs.length) {
       const vivas = new Set(allSubs.map((s: any) => s.id));
       const { data: locais } = await admin.from('subscriptions')
-        .select('id, asaas_id').eq('tenant_id', tenantId).not('asaas_id', 'is', null);
-      const orfas = (locais || []).filter((s: any) => !vivas.has(s.asaas_id)).map((s: any) => s.id);
+        .select('id, asaas_id, status').eq('tenant_id', tenantId).not('asaas_id', 'is', null);
+      const orfas = (locais || [])
+        .filter((s: any) => !vivas.has(s.asaas_id) && String(s.status || '').toUpperCase() !== 'INACTIVE')
+        .map((s: any) => s.id);
       await deleteIn(admin, 'subscriptions', orfas);
       counts.subscriptions_removed = orfas.length;
     }

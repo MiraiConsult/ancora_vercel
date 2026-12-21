@@ -958,6 +958,19 @@ Deno.serve(async (req: Request) => {
         break;
       }
 
+      case 'cancel_subscription': {
+        // Cancelar no Asaas é remover a assinatura (para de gerar cobrança).
+        // Aqui ela fica, como INACTIVE, para o histórico e a lista de
+        // encerradas; o asaas-sync não apaga as INACTIVE.
+        const hoje = new Date().toISOString().slice(0, 10);
+        if (params.subscriptionId) await asaas(`/subscriptions/${params.subscriptionId}`, 'DELETE');
+        const { error } = await supabase.from('subscriptions')
+          .update({ status: 'INACTIVE', end_date: hoje }).eq('id', params.rowId);
+        if (error) throw new Error('Assinatura cancelada no Asaas, mas falhou ao marcar aqui: ' + error.message);
+        result = { cancelled: true, end_date: hoje };
+        break;
+      }
+
       case 'delete_subscription': {
         if (params.subscriptionId) await asaas(`/subscriptions/${params.subscriptionId}`, 'DELETE');
         const { error } = await supabase.from('subscriptions').delete().eq('id', params.rowId);

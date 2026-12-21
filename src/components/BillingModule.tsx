@@ -2,7 +2,7 @@ import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { Company, Product, FinancialRecord, Subscription, RevenueType, User } from '../types';
 import {
   asaasCreateCharge, asaasCreateSubscription, asaasSyncAll, asaasCreateClient,
-  asaasUpdateCharge, asaasUpdateSubscription, asaasDeleteSubscription,
+  asaasUpdateCharge, asaasUpdateSubscription, asaasCancelSubscription,
 } from '../services/asaasService';
 import { supabase } from '../lib/supabaseClient';
 import {
@@ -212,38 +212,37 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
     pedirExclusao(rs, onProgress);
 
   /**
-   * Cancelar assinatura. No Asaas, cancelar é remover a assinatura: ele para de
-   * gerar cobranças e ela some da lista (as cobranças já pagas ficam no
-   * histórico). A que é paga por fora existe só aqui: vira "Inativa" e
-   * continua visível em "mostrar encerradas".
+   * Cancelar assinatura: no Asaas ela é removida (para de gerar cobranças);
+   * aqui fica como "Inativa", visível em "mostrar encerradas". As cobranças
+   * já pagas continuam no histórico.
    */
   const handleCancelSub = async (s: Subscription) => {
     const quem = `${clientName(s.client_id)} (${formatBRL(s.value)})`;
-    const aviso = s.asaas_id
-      ? `Cancelar a assinatura de ${quem}?\n\nO Asaas para de gerar novas cobranças. As cobranças já pagas continuam no histórico.`
-      : `Cancelar a assinatura de ${quem}?\n\nEla fica como encerrada e sai da projeção.`;
+    const aviso = `Cancelar a assinatura de ${quem}?\n\n`
+      + (s.asaas_id ? 'O Asaas para de gerar novas cobranças. ' : '')
+      + 'Ela fica como encerrada e sai da projeção. As cobranças já pagas continuam no histórico.';
     if (!window.confirm(aviso)) return;
     try {
+      let hoje = todayISO();
       if (s.asaas_id) {
-        await asaasDeleteSubscription({ rowId: s.id, subscriptionId: s.asaas_id });
-        setSubscriptions(prev => prev.filter(x => x.id !== s.id));
+        hoje = (await asaasCancelSubscription({ rowId: s.id, subscriptionId: s.asaas_id })).end_date || hoje;
       } else {
-        const hoje = todayISO();
         const { error } = await supabase.from('subscriptions')
           .update({ status: 'INACTIVE', end_date: hoje }).eq('id', s.id);
         if (error) throw new Error(error.message);
-        setSubscriptions(prev => prev.map(x => x.id === s.id ? { ...x, status: 'INACTIVE', end_date: hoje } : x));
       }
+      setSubscriptions(prev => prev.map(x => x.id === s.id ? { ...x, status: 'INACTIVE', end_date: hoje } : x));
     } catch (e: any) {
       alert(`Erro ao cancelar assinatura: ${e.message}`);
     }
   };
 
-  /** Excluir de vez: só para a assinatura de fora do Asaas que já foi encerrada. */
+  /** Excluir de vez a assinatura já encerrada (no Asaas ela já não existe). */
   const handleDeleteSub = async (s: Subscription) => {
     if (!window.confirm(`Excluir de vez a assinatura encerrada de ${clientName(s.client_id)} (${formatBRL(s.value)})?`)) return;
     try {
-      await asaasDeleteSubscription({ rowId: s.id, subscriptionId: s.asaas_id });
+      const { error } = await supabase.from('subscriptions').delete().eq('id', s.id);
+      if (error) throw new Error(error.message);
       setSubscriptions(prev => prev.filter(x => x.id !== s.id));
     } catch (e: any) {
       alert(`Erro ao excluir assinatura: ${e.message}`);
@@ -872,7 +871,7 @@ const BillingList: React.FC<BillingListProps> = ({
                               <X size={16} />
                             </button>
                           )}
-                          {(!isSub || (!row.active && !s!.asaas_id)) && (
+                          {(!isSub || !row.active) && (
                             <button
                               onClick={() => (isSub ? onDeleteSub(s!) : onDeleteCharge(r!))}
                               className="p-2 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"

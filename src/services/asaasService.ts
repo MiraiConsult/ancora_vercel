@@ -199,6 +199,10 @@ export const asaasApprovePayment = (intentId: string) =>
 export const asaasRejectPayment = (intentId: string, reason?: string) =>
   invoke('reject_payment', { intentId, reason }) as Promise<{ rejected: boolean }>;
 
+/** Cancela no Asaas e mantém a linha aqui como INACTIVE (histórico). */
+export const asaasCancelSubscription = (params: { rowId: string; subscriptionId?: string }) =>
+  invoke('cancel_subscription', params) as Promise<{ cancelled: boolean; end_date: string }>;
+
 export const asaasDeleteSubscription = (params: { rowId: string; subscriptionId?: string }) =>
   invoke('delete_subscription', params);
 

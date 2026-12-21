@@ -131,3 +131,36 @@ export function devolucoesDoExtrato(
   }
   return out;
 }
+
+/** Rubrica dos repasses ao credor dos acordos (plano de contas da MirAI). */
+export const RUBRICA_REPASSE_CREDOR = 'coa_repasse_credor';
+
+/**
+ * Para quem foi a saída, pela descrição do extrato do Asaas
+ * ("Transação via Pix com chave para LUNICA ODONTOLOGIA LTDA" → "lunicaodontologialtda").
+ * Vazio quando a descrição não diz o destinatário.
+ */
+export function destinatarioDoExtrato(descricao?: unknown): string {
+  const m = String(descricao ?? '').match(/\spara\s+(.+)$/i);
+  const nome = m ? soLetras(m[1]) : '';
+  return nome.length >= 3 ? nome : '';
+}
+
+/**
+ * Credores dos acordos: quem já recebeu um repasse classificado.
+ * `descricoes` são as dos lançamentos já na rubrica de repasse ao credor.
+ */
+export function credoresDosRepasses(descricoes: unknown[]): Set<string> {
+  return new Set(descricoes.map(destinatarioDoExtrato).filter(Boolean));
+}
+
+/**
+ * A saída do extrato é repasse ao credor quando vai para alguém que já
+ * recebeu repasse antes. O primeiro repasse a um credor novo é classificado
+ * na tela; dali em diante os dele entram classificados.
+ */
+export function ehRepasseAoCredor(linha: Pick<LinhaExtrato, 'value' | 'description'>, credores: Set<string>): boolean {
+  if ((Number(linha.value) || 0) >= 0) return false;
+  const destino = destinatarioDoExtrato(linha.description);
+  return !!destino && credores.has(destino);
+}

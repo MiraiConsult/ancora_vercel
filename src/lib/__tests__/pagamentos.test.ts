@@ -1,7 +1,7 @@
 // Regras que rodam no servidor (webhook e sync do Asaas), testadas daqui.
 import { describe, expect, it } from 'vitest';
 import {
-  casarPedidoPixQr, devolucoesDoExtrato, soData,
+  casarPedidoPixQr, credoresDosRepasses, destinatarioDoExtrato, devolucoesDoExtrato, ehRepasseAoCredor, soData,
 } from '../../../supabase/functions/_shared/pagamentos';
 
 describe('soData — a data da baixa nunca leva hora', () => {
@@ -112,5 +112,35 @@ describe('devolucoesDoExtrato — PIX debitado e devolvido', () => {
   it('taxa da transferência que falhou continua sendo taxa', () => {
     const comTaxa = [extrato[2], { id: 'f1', value: -3.49, date: '2026-12-04', type: 'TRANSFER_FEE', transferId: 't_caio_falhou' }];
     expect([...devolucoesDoExtrato(comTaxa, falhou).keys()]).toEqual(['l3']);
+  });
+});
+
+describe('repasse ao credor — PIX para quem já recebeu repasse entra classificado', () => {
+  const credores = credoresDosRepasses([
+    'Transação via Pix com chave para LUNICA ODONTOLOGIA LTDA',
+    'Transação via Pix com chave para Bruno paes wanderley',
+    'Repasse lançado à mão',
+  ]);
+
+  it('tira o destinatário da descrição do extrato', () => {
+    expect(destinatarioDoExtrato('Transação via Pix com chave para LEONARDO B. LOPES CLINICA ODONTOLOGICA ME'))
+      .toBe('leonardoblopesclinicaodontologicame');
+    expect(destinatarioDoExtrato('Débito automático da fatura do Cartão Asaas')).toBe('');
+    expect(destinatarioDoExtrato(null)).toBe('');
+  });
+
+  it('credor conhecido: é repasse, sem ligar para maiúsculas e pontuação', () => {
+    expect(ehRepasseAoCredor({ value: -277.15, description: 'Transação via Pix com chave para LUNICA ODONTOLOGIA LTDA' }, credores)).toBe(true);
+    expect(ehRepasseAoCredor({ value: '-373.43', description: 'Transação via Pix com chave para BRUNO PAES WANDERLEY' }, credores)).toBe(true);
+  });
+
+  it('credor novo, entrada ou fatura do cartão: fica a classificar', () => {
+    expect(ehRepasseAoCredor({ value: -100, description: 'Transação via Pix com chave para CLINICA NOVA LTDA' }, credores)).toBe(false);
+    expect(ehRepasseAoCredor({ value: 277.15, description: 'Transação via Pix com chave para LUNICA ODONTOLOGIA LTDA' }, credores)).toBe(false);
+    expect(ehRepasseAoCredor({ value: -765.88, description: 'Débito automático da fatura do Cartão Asaas' }, credores)).toBe(false);
+  });
+
+  it('sem nenhum repasse classificado, nada é repasse', () => {
+    expect(ehRepasseAoCredor({ value: -10, description: 'Transação via Pix com chave para LUNICA ODONTOLOGIA LTDA' }, new Set())).toBe(false);
   });
 });

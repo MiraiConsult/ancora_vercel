@@ -8,7 +8,9 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import {
   applySplit, baixasQueDuplicamPix, carregarClassificacao, clienteIgnorado, descricaoIgnorada, normalize,
 } from '../_shared/cobrancaAsaas.ts';
-import { CATEGORIA_DEVOLUCAO, devolucoesDoExtrato } from '../_shared/pagamentos.ts';
+import {
+  CATEGORIA_DEVOLUCAO, RUBRICA_REPASSE_CREDOR, credoresDosRepasses, devolucoesDoExtrato, ehRepasseAoCredor,
+} from '../_shared/pagamentos.ts';
 
 const ASAAS_BASE_URL = Deno.env.get('ASAAS_BASE_URL') || 'https://api.asaas.com/v3';
 const ASAAS_API_KEY = Deno.env.get('ASAAS_API_KEY') || '';
@@ -29,13 +31,42 @@ const EXTRATO_DESDE = '2026-11-01';
 const diasEntre = (a: string, b: string) =>
   Math.round((Date.parse(b.slice(0, 10)) - Date.parse(a.slice(0, 10))) / 86400000);
 
+/** Quanto esperar o Asaas responder, por chamada. */
+const TEMPO_LIMITE_MS = 25_000;
+
+/**
+ * Uma chamada ao Asaas. Quando o Asaas está instável ele responde 404, 429 ou
+ * 5xx sem dizer o motivo, ou demora minutos: a chamada desiste em 25 s, tenta
+ * mais uma vez e, se falhar de novo, diz que é instabilidade do Asaas.
+ */
 async function asaas(path: string) {
-  const res = await fetch(`${ASAAS_BASE_URL}${path}`, {
-    headers: { 'Content-Type': 'application/json', 'access_token': ASAAS_API_KEY },
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.errors?.[0]?.description || `Erro Asaas (${res.status})`);
-  return data;
+  const rota = path.split('?')[0];
+  let ultimo = '';
+  for (let tentativa = 1; tentativa <= 2; tentativa++) {
+    if (tentativa > 1) await new Promise((r) => setTimeout(r, 2000));
+    let res: Response;
+    try {
+      res = await fetch(`${ASAAS_BASE_URL}${path}`, {
+        headers: { 'Content-Type': 'application/json', 'access_token': ASAAS_API_KEY },
+        signal: AbortSignal.timeout(TEMPO_LIMITE_MS),
+      });
+    } catch (e) {
+      ultimo = (e as Error)?.name === 'TimeoutError' ? `sem resposta em ${TEMPO_LIMITE_MS / 1000} s` : 'falha de conexão';
+      continue;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) return data;
+    const motivo = data?.errors?.[0]?.description;
+    // Erro explicado pelo Asaas (dado inválido, sem permissão) não melhora tentando de novo.
+    if (motivo) throw new Error(motivo);
+    ultimo = `erro ${res.status}`;
+    if (!(res.status === 404 || res.status === 429 || res.status >= 500)) break;
+  }
+  console.warn(`asaas ${rota}: ${ultimo}`);
+  throw new Error(
+    `o Asaas não respondeu (${ultimo} em ${rota}). Costuma ser instabilidade do Asaas ` +
+    '(status.asaas.com); o sistema tenta de novo sozinho a cada 5 minutos.',
+  );
 }
 
 async function asaasList(path: string): Promise<any[]> {
@@ -68,14 +99,15 @@ async function deleteIn(admin: any, table: string, ids: string[]) {
   }
 }
 
-/** Uma linha do extrato como lançamento (a classificar, salvo taxa e devolução). */
+/** Uma linha do extrato como lançamento (a classificar, salvo taxa, devolução e repasse ao credor). */
 function linhaDoExtrato(
-  t: any, tenantId: string, asaasBankId: string, rubricaTaxa: any, devolucao?: string,
+  t: any, tenantId: string, asaasBankId: string, rubricaTaxa: any, devolucao?: string, rubricaRepasse?: any,
 ) {
   const valor = Math.round((Number(t.value) || 0) * 100) / 100;
   const tipo = String(t.type || '');
   const data = String(t.date || '').slice(0, 10);
-  const classificada = tipo.includes('FEE') && rubricaTaxa;
+  const rubrica = devolucao ? null : tipo.includes('FEE') ? rubricaTaxa : rubricaRepasse;
+  const classificada = !!rubrica;
   return {
     id: `fx${t.id}`,
     tenant_id: tenantId,
@@ -88,8 +120,8 @@ function linhaDoExtrato(
     paymentDate: data,
     bankId: asaasBankId,
     asaas_transaction_id: t.id,
-    category: devolucao ? CATEGORIA_DEVOLUCAO : classificada ? rubricaTaxa.rubricName : 'A CLASSIFICAR',
-    rubricId: classificada ? rubricaTaxa.id : null,
+    category: devolucao ? CATEGORIA_DEVOLUCAO : classificada ? rubrica.rubricName : 'A CLASSIFICAR',
+    rubricId: classificada ? rubrica.id : null,
     // Devolução conta no saldo (foi e voltou) e fica fora do DRE.
     needsValidation: !classificada && !devolucao,
     non_operating: !!devolucao,
@@ -101,7 +133,8 @@ function linhaDoExtrato(
  * Extrato do Asaas para dentro do sistema.
  *
  * Tudo que mexe no saldo do Asaas entra. Cobrança, conta paga e transferência
- * feitas por aqui já existem e não entram de novo. Lançamento feito à mão com
+ * feitas por aqui já existem e não entram de novo. PIX para quem já recebeu
+ * repasse ao credor entra já classificado como repasse. Lançamento feito à mão com
  * o mesmo valor, até 5 dias da data, é ligado à linha do extrato e vira pago
  * nela, em vez de duplicar; a ligação fica em `conciliacoes`, para poder ser
  * desfeita na tela de conciliação. Taxa do Asaas entra já classificada;
@@ -120,7 +153,7 @@ async function processarExtrato(
   asaasBankId: string,
   extrato: any[],
   ehCobranca: (t: any) => boolean,
-  counts: { extrato_novos: number; extrato_ligados: number; extrato_devolucoes: number },
+  counts: { extrato_novos: number; extrato_ligados: number; extrato_devolucoes: number; extrato_repasses: number },
 ) {
   if (!extrato.length) return;
 
@@ -151,6 +184,17 @@ async function processarExtrato(
 
   const { data: rubricaTaxa } = await admin.from('chart_of_accounts')
     .select('id, rubricName').eq('id', 'coa_tarifas_asaas').maybeSingle();
+
+  // Repasse ao credor dos acordos: o PIX para quem já recebeu repasse entra
+  // classificado. Os credores saem dos repasses já classificados.
+  const { data: rubricaRepasse } = await admin.from('chart_of_accounts')
+    .select('id, rubricName').eq('id', RUBRICA_REPASSE_CREDOR).eq('tenant_id', tenantId).maybeSingle();
+  let credores = new Set<string>();
+  if (rubricaRepasse) {
+    const { data: repassesRows } = await admin.from('financial_records')
+      .select('description').eq('tenant_id', tenantId).eq('rubricId', rubricaRepasse.id).lt('amount', 0);
+    credores = credoresDosRepasses((repassesRows || []).map((r: any) => r.description));
+  }
 
   // Transferências que o sistema pediu e o Asaas não entregou. O id fica
   // no pedido (payment_intents) mesmo depois de sair do lançamento.
@@ -225,7 +269,8 @@ async function processarExtrato(
     // Débito devolvido e o estorno dele: o dinheiro foi e voltou. Não é
     // pagamento de nada, então não procura lançamento para dar baixa.
     const devolucao = devolucoes.get(t.id);
-    const linha = linhaDoExtrato(t, tenantId, asaasBankId, rubricaTaxa, devolucao);
+    const repasse = !ehTaxa && !devolucao && ehRepasseAoCredor(t, credores);
+    const linha = linhaDoExtrato(t, tenantId, asaasBankId, rubricaTaxa, devolucao, repasse ? rubricaRepasse : null);
     if (!ehTaxa && !devolucao) {
       if (t.paymentId && ehCobranca(t)) continue;
       if (t.transferId && transferencias.has(t.transferId)) continue;
@@ -247,6 +292,7 @@ async function processarExtrato(
       }
     }
     if (devolucao) counts.extrato_devolucoes++;
+    if (repasse) counts.extrato_repasses++;
     novos.push(linha);
   }
   if (novos.length) {
@@ -304,7 +350,7 @@ Deno.serve(async (req: Request) => {
     const counts = {
       customers_new: 0, customers_linked: 0, payments: 0, subscriptions: 0, bills: 0,
       payments_removed: 0, subscriptions_removed: 0, baixas_duplicadas: 0,
-      extrato_novos: 0, extrato_ligados: 0, extrato_devolucoes: 0,
+      extrato_novos: 0, extrato_ligados: 0, extrato_devolucoes: 0, extrato_repasses: 0,
       asaas_balance: null as number | null,
     };
 

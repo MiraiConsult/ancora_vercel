@@ -11,6 +11,7 @@ import { ArrowDown, ArrowUp, RotateCcw, Search, X } from 'lucide-react';
 import { Company } from '../types';
 import { supabase } from '../lib/supabaseClient';
 import { ClientSystemRow, SISTEMA_NOME, SistemaKey, SystemOverride } from '../lib/clientMovement';
+import { hojeISO } from '../lib/hoje';
 
 interface Props {
   rows: ClientSystemRow[];
@@ -29,7 +30,7 @@ type Ordem = 'nome' | 'entrada' | 'valor' | 'situacao';
 type FiltroSituacao = 'todos' | 'ativos' | 'sairam' | 'aEntrar';
 
 const brl = (v: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(v || 0);
-const hoje = () => new Date().toISOString().slice(0, 10);
+const hoje = () => hojeISO();
 
 const campo = 'h-8 px-2 rounded-md border border-transparent bg-transparent text-[13px] text-mirai-ink tabular-nums hover:border-gray-200 focus:border-mcsystem-500 focus:bg-white outline-none';
 

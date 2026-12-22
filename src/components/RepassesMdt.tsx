@@ -10,6 +10,7 @@ import { buscarRepassesMdt } from '../services/kaivaaService';
 import {
   RepassesKaivaa, porCredor, previstoPorMes, semNoExtrato, totaisPorTipo,
 } from '../lib/repassesMdt';
+import { mesAtualISO } from '../lib/hoje';
 
 const MESES = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
 const brl = (v: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(v || 0);
@@ -31,7 +32,7 @@ export const RepassesMdt: React.FC<Props> = ({ records }) => {
   };
   useEffect(() => { carregar(); }, []);
 
-  const mesAtual = new Date().toISOString().slice(0, 7);
+  const mesAtual = mesAtualISO();
   const idsNoExtrato = useMemo(
     () => new Set(records.map(r => r.asaas_transfer_id).filter(Boolean) as string[]), [records]);
 

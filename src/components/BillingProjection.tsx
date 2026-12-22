@@ -6,6 +6,7 @@ import {
 import { ChevronDown, ChevronRight, TrendingUp, X, Users } from 'lucide-react';
 import { monthlyFactor } from '../lib/cycles';
 import { projectSubscriptions } from '../lib/subscriptionProjection';
+import { hojeISO } from '../lib/hoje';
 
 interface BillingProjectionProps {
   /** Cobranças do Asaas (registros com asaas_payment_id). */
@@ -34,7 +35,7 @@ const short = (v: number) => {
   return String(Math.round(v));
 };
 
-const todayISO = () => new Date().toISOString().slice(0, 10);
+const todayISO = () => hojeISO();
 
 const shiftMonth = (key: string, n: number) => {
   const [y, m] = key.split('-').map(Number);

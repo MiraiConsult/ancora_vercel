@@ -15,6 +15,7 @@ import { ChartOfAccount, Company, FinancialRecord, Product, RevenueType, Supplie
 import { isProjected } from '../lib/subscriptionProjection';
 import { dataDoLancamento } from '../lib/dataLancamento';
 import { ChargeShareModal } from './ChargeShareModal';
+import { hojeISO } from '../lib/hoje';
 
 interface RecordsDrillModalProps {
   open: boolean;
@@ -88,7 +89,7 @@ export const RecordsDrillModal: React.FC<RecordsDrillModalProps> = ({
    */
   const [produtoEditado, setProdutoEditado] = useState<Record<string, string | null>>({});
 
-  const hoje = new Date().toISOString().slice(0, 10);
+  const hoje = hojeISO();
 
   /** Cliente na entrada, fornecedor na saída — a coluna é a mesma. */
   const partyOf = (r: FinancialRecord) =>

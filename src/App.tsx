@@ -1,13 +1,29 @@
-import React, { useState, useEffect } from 'react';
+import React, { Suspense, lazy, useState, useEffect } from 'react';
 import { Sidebar } from './components/Sidebar';
-import { FinanceDashboard } from './components/FinanceDashboard';
-import { CompaniesModule } from './components/CompaniesModule';
-import { ProductsModule } from './components/ProductsModule';
-import { BillingModule } from './components/BillingModule';
 import { OverviewDashboard } from './components/OverviewDashboard';
 import { RegistrationsModule } from './components/RegistrationsModule';
-import { SuppliersModule } from './components/SuppliersModule';
 import type { MainTab } from './components/FinanceDashboard';
+
+// Cada tela é baixada quando é aberta. Antes o sistema inteiro vinha num
+// arquivo só de 2 MB, inclusive a página inicial e telas que a pessoa não abre.
+const FinanceDashboard = lazy(() => import('./components/FinanceDashboard').then(m => ({ default: m.FinanceDashboard })));
+const CompaniesModule = lazy(() => import('./components/CompaniesModule').then(m => ({ default: m.CompaniesModule })));
+const ProductsModule = lazy(() => import('./components/ProductsModule').then(m => ({ default: m.ProductsModule })));
+const BillingModule = lazy(() => import('./components/BillingModule').then(m => ({ default: m.BillingModule })));
+const SuppliersModule = lazy(() => import('./components/SuppliersModule').then(m => ({ default: m.SuppliersModule })));
+const LandingPage = lazy(() => import('./components/LandingPage').then(m => ({ default: m.LandingPage })));
+const SettingsModule = lazy(() => import('./components/SettingsModule').then(m => ({ default: m.SettingsModule })));
+const ReportsModule = lazy(() => import('./components/ReportsModule').then(m => ({ default: m.ReportsModule })));
+const SystemsReport = lazy(() => import('./components/SystemsReport').then(m => ({ default: m.SystemsReport })));
+const FechamentoMensal = lazy(() => import('./components/FechamentoMensal').then(m => ({ default: m.FechamentoMensal })));
+const ListsModule = lazy(() => import('./components/ListsModule').then(m => ({ default: m.ListsModule })));
+const DataExportModule = lazy(() => import('./components/DataExportModule').then(m => ({ default: m.DataExportModule })));
+
+const Carregando = () => (
+  <div className="h-full min-h-[40vh] w-full flex items-center justify-center">
+    <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-mcsystem-500"></div>
+  </div>
+);
 
 // Páginas do menu que abrem o módulo financeiro numa aba específica
 const FINANCE_TABS: Record<string, MainTab> = {
@@ -48,29 +64,14 @@ const PAGE_TITLES: Record<string, string> = {
   settings: 'Configurações',
 };
 import { LoginScreen } from './components/LoginScreen';
-import { LandingPage } from './components/LandingPage';
-import { SettingsModule } from './components/SettingsModule';
-import { ReportsModule } from './components/ReportsModule';
-import { SystemsReport } from './components/SystemsReport';
-import { FechamentoMensal } from './components/FechamentoMensal';
-import { ListsModule } from './components/ListsModule';
-import { DataExportModule } from './components/DataExportModule';
 import { TenantSelector } from './components/TenantSelector';
 import { PortaoTermos } from './components/PortaoTermos';
 import { AuthCallback } from './components/AuthCallback';
+import { Alertas } from './components/Alertas';
 import { User, RevenueType, Bank, Company, FinancialRecord, Tenant, SystemNotification, ChartOfAccount, GeneralNote, Product, Subscription, Supplier } from './types';
 import { ShieldAlert, Wifi, WifiOff, AlertTriangle, HelpCircle, X, Database, Building2, Menu } from 'lucide-react';
 import { supabase, supabaseUrl, supabaseKey } from './lib/supabaseClient'; // Import credentials
 import { isAsaasEnabled } from './config';
-import {
-  MOCK_USERS,
-  MOCK_REVENUE_TYPES,
-  MOCK_BANKS,
-  MOCK_NOTIFICATIONS,
-  MOCK_CHART_OF_ACCOUNTS,
-  MOCK_COMPANIES,
-  MOCK_FINANCE
-} from './constants';
 
 interface HelpModalProps {
   title: string;
@@ -149,7 +150,7 @@ const App: React.FC = () => {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [currentTenant, setCurrentTenant] = useState<Tenant | null>({
       id: 'default',
-      name: 'Mirai Finance Demo',
+      name: 'MirAI Consult',
       plan: 'Premium',
       description: 'Plataforma de gestão financeira.'
   });
@@ -212,7 +213,6 @@ const App: React.FC = () => {
   };
 
   const handleLogout = () => {
-    console.log("[LOGOUT] Clearing application state.");
     setUser(null);
     setShowLoginScreen(false);
 
@@ -228,10 +228,8 @@ const App: React.FC = () => {
   }
 
   const handleAuthSession = async (session: any) => {
-    console.log("Auth State Change Detected. Processing session...");
 
     if (session?.user) {
-      console.log(`[AUTH] Session ACTIVE. User ID: ${session.user.id}`);
 
       const { data: profile, error } = await supabase
         .from('profiles')
@@ -257,7 +255,6 @@ const App: React.FC = () => {
         is_super_admin: profile.is_super_admin || false
       };
 
-      console.log('[AUTH] Authenticated User set in App state:', appUser);
       setUser(appUser);
       setIsSuperAdmin(appUser.is_super_admin || false);
       setShowLoginScreen(false); // Fechar tela de login para usuários reais
@@ -272,7 +269,6 @@ const App: React.FC = () => {
       await fetchAppData(appUser);
 
     } else {
-      console.log("[AUTH EVENT] Session INACTIVE. User is logged out.");
       handleLogout();
     }
     setLoading(false);
@@ -286,7 +282,6 @@ const App: React.FC = () => {
         return;
       }
 
-      const isMockUser = effectiveUser.id.startsWith('u');
 
       // Se é super admin, usar tenant impersonado ao invés do tenant próprio
       // Priorizar parâmetro impersonatedTenant se fornecido
@@ -296,30 +291,6 @@ const App: React.FC = () => {
           ? impersonatedTenantId
           : effectiveUser.tenant_id;
 
-      console.log('[FETCH] effectiveTenantId:', effectiveTenantId, '| impersonatedTenant param:', impersonatedTenant, '| impersonatedTenantId state:', impersonatedTenantId);
-
-      if (isMockUser) {
-        setCompanies(MOCK_COMPANIES);
-        setFinanceRecords(MOCK_FINANCE);
-        setProducts([]);
-        setSubscriptions([]);
-        setBanks(MOCK_BANKS);
-        setRevenueTypes(MOCK_REVENUE_TYPES);
-        setNotifications(MOCK_NOTIFICATIONS);
-        setAllUsers(MOCK_USERS);
-        setChartOfAccounts(MOCK_CHART_OF_ACCOUNTS);
-        setGeneralNotes([]);
-        setCurrentTenant({
-          id: 'default',
-          name: 'Mirai Finance Demo',
-          plan: 'Premium',
-          website: 'https://mcsystem.com.br/',
-          email: 'contato@mcsystem.com',
-          description: 'Plataforma de gestão financeira.'
-        });
-        setLoading(false);
-        return;
-      }
 
       const queryWithTenant = (table: string, orderBy?: string) => lerTabela(table, effectiveTenantId, orderBy);
 
@@ -393,7 +364,7 @@ const App: React.FC = () => {
    * Falha na leitura mantém o que já está na tela.
    */
   const recarregarFinanceiro = async () => {
-    if (!user || user.id.startsWith('u')) return;
+    if (!user) return;
     const tenantId = (user.is_super_admin && impersonatedTenantId) ? impersonatedTenantId : user.tenant_id;
     const [fin, contas] = await Promise.all([lerTabela('financial_records', tenantId), lerTabela('banks', tenantId)]);
     if (!fin.error) setFinanceRecords(fin.data);
@@ -413,15 +384,8 @@ const App: React.FC = () => {
   };
 
   const handleLogin = async (loggedInUser: User) => {
-      console.log('[LOGIN] Processing login for user:', loggedInUser.email);
       setUser(loggedInUser);
       setShowLoginScreen(false); // Fechar tela de login
-
-      // Se é usuário mock, usar dados mock
-      if (loggedInUser.id.startsWith('u')) {
-          await fetchAppData(loggedInUser);
-          return;
-      }
 
       // Para usuários reais, verificar se é super admin
       if (loggedInUser.is_super_admin && !impersonatedTenantId) {
@@ -540,8 +504,9 @@ const handleAddUser = async (newUser: User) => {
   if (loading) return (
       <div className="h-screen w-full flex items-center justify-center bg-mcsystem-50">
           <div className="flex flex-col items-center">
-              <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-mcsystem-500 mb-4"></div>
-              <p className="text-gray-500 font-medium">Carregando Mirai Finance...</p>
+              <img src="/logo-color.png" alt="MirAI" className="h-10 w-auto mb-6" />
+              <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-mcsystem-500 mb-4"></div>
+              <p className="text-gray-500 font-medium">Carregando…</p>
               <p className="text-xs text-gray-400 mt-2">Se demorar, verificaremos a conexão automaticamente.</p>
           </div>
       </div>
@@ -549,7 +514,7 @@ const handleAddUser = async (newUser: User) => {
 
   if (!user) {
       if (showLoginScreen) return <LoginScreen onLogin={handleLogin} onBack={() => setShowLoginScreen(false)} connectionStatus={connectionStatus} />;
-      else return <LandingPage onLoginClick={() => setShowLoginScreen(true)} />;
+      else return <Suspense fallback={<Carregando />}><LandingPage onLoginClick={() => setShowLoginScreen(true)} /></Suspense>;
   }
 
   const isAdmin = user.role === 'admin';
@@ -783,7 +748,6 @@ const handleAddUser = async (newUser: User) => {
   };
 
   const handleSelectTenant = async (tenantId: string, tenantName: string) => {
-    console.log('[SELECT TENANT] Selected:', tenantName, '| ID:', tenantId);
     setImpersonatedTenantId(tenantId);
     setImpersonatedTenantName(tenantName);
     setShowTenantSelector(false);
@@ -876,12 +840,13 @@ const handleAddUser = async (newUser: User) => {
                       <Database size={14} className="text-gray-400"/>
                       <span className={`text-xs font-medium ${connectionStatus === 'connected' ? 'text-gray-500' : connectionStatus === 'missing_tables' ? 'text-yellow-700' : 'text-red-700'}`}>{connectionStatus === 'connected' ? 'Sistema Online' : connectionStatus === 'missing_tables' ? 'Configuração Pendente' : 'Desconectado'}</span>
                   </div>
+                  <Alertas notifications={notifications} setNotifications={setNotifications} />
                   <div className="text-right hidden md:block"><p className="text-sm font-bold text-gray-800">{user.name}</p><p className="text-xs text-gray-500">{user.email}</p></div>
                   <div className="h-10 w-10 bg-mirai-panel rounded-full flex items-center justify-center text-mirai-lime text-sm font-semibold">{user.avatar || user.name.substring(0,2).toUpperCase()}</div>
               </div>
            </header>
            <div className="flex-1 relative min-h-0">
-             {renderContent()}
+             <Suspense fallback={<Carregando />}>{renderContent()}</Suspense>
            </div>
         </main>
       </div>

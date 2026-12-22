@@ -19,6 +19,7 @@ import { isProjected, projectSubscriptions } from '../lib/subscriptionProjection
 import { abateDespesa, rubricasDeDespesa } from '../lib/abateDespesa';
 import { RepassesMdt } from './RepassesMdt';
 import { UsoIaAnthropic } from './UsoIaAnthropic';
+import { mesAtualISO } from '../lib/hoje';
 
 interface SystemsReportProps {
   records: FinancialRecord[];
@@ -69,7 +70,7 @@ export const SystemsReport: React.FC<SystemsReportProps> = ({
   records, subscriptions, products, companies, chartOfAccounts,
 }) => {
   const anoAtual = new Date().getFullYear();
-  const mesAtual = new Date().toISOString().slice(0, 7);
+  const mesAtual = mesAtualISO();
   const [sistema, setSistema] = useState<SistemaKey>('HG');
   const [ano, setAno] = useState(anoAtual);
   const [comPrevisto, setComPrevisto] = useState(true);

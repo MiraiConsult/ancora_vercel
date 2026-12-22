@@ -6,6 +6,7 @@ import {
   Search, Copy, Check, Phone, ChevronDown, QrCode, Pencil, Trash2, X,
 } from 'lucide-react';
 import { ChargeShareModal } from './ChargeShareModal';
+import { hojeISO } from '../lib/hoje';
 
 interface ReceivablesAgendaProps {
   records: FinancialRecord[];
@@ -27,7 +28,7 @@ const fmtDate = (iso?: string) => {
   const [y, m, d] = iso.slice(0, 10).split('-');
   return `${d}/${m}/${y}`;
 };
-const todayISO = () => new Date().toISOString().slice(0, 10);
+const todayISO = () => hojeISO();
 /** Busca sem acento e sem caixa: "gdo" acha "GDO", "vitoria" acha "Vitória". */
 const normalizar = (s?: string) => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 const daysBetween = (iso: string) => {

@@ -4,6 +4,7 @@ import React, { useState, useMemo } from 'react';
 import { FinancialRecord, Bank, TransactionType, TransactionStatus } from '../../types';
 import { ComposedChart, Area, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import { Landmark, Wallet } from 'lucide-react';
+import { saldoDaConta } from '../../lib/saldo';
 
 interface CashEvolutionByBankProps {
   records: FinancialRecord[];
@@ -92,10 +93,10 @@ export const CashEvolutionByBank: React.FC<CashEvolutionByBankProps> = ({ record
       chartData: finalChartData,
       fullStatementData: statementWithInitialBalance,
       selectedBank: currentBank,
-      // Mesma conta do sync do Asaas (saldo inicial + tudo que está pago na
-      // conta), para o número bater com o extrato de lá logo após sincronizar.
-      saldoHoje: (currentBank.initialBalance || 0)
-        + bankTransactions.filter(t => t.status === TransactionStatus.PAID).reduce((acc, t) => acc + (t.amount || 0), 0),
+      // A mesma conta da conciliação (lib/saldo): o que já caiu na conta até
+      // hoje. Recebimento de cartão com crédito futuro está "Pago", mas ainda
+      // não é saldo — somá-lo deixava este número acima do Asaas.
+      saldoHoje: saldoDaConta(records, currentBank),
     };
 
   }, [records, banks, selectedBankId]);

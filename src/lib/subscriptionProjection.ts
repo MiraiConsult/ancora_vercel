@@ -11,6 +11,7 @@
 
 import { FinancialRecord, Subscription, TransactionStatus, TransactionType } from '../types';
 import { cycleStep } from './cycles';
+import { hojeISO } from './hoje';
 
 /** Prefixo do id das linhas projetadas — é o que as distingue das reais. */
 export const PROJECTED_PREFIX = 'prev:';
@@ -83,7 +84,7 @@ export function projectSubscriptions(
     emitidas.set(subId, (emitidas.get(subId) || 0) + 1);
   }
 
-  const hoje = new Date().toISOString().slice(0, 10);
+  const hoje = hojeISO();
   const out: FinancialRecord[] = [];
 
   for (const sub of subscriptions) {

@@ -4,6 +4,7 @@ import {
   FiscalStatus, InvoiceTaxes, InvoicePeriod, SubscriptionInvoiceSettings,
 } from '../services/asaasService';
 import { X, Save, Loader2, Receipt, AlertTriangle, Trash2, ChevronDown, ChevronRight } from 'lucide-react';
+import { hojeISO } from '../lib/hoje';
 
 type Target =
   /** Nota automática em toda cobrança gerada pela assinatura. */
@@ -18,7 +19,7 @@ interface InvoiceModalProps {
 }
 
 const brl = (v: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(v || 0);
-const todayISO = () => new Date().toISOString().slice(0, 10);
+const todayISO = () => hojeISO();
 
 const PERIODS: { value: InvoicePeriod; label: string }[] = [
   { value: 'ON_PAYMENT_CONFIRMATION', label: 'Quando o pagamento for confirmado' },

@@ -7,6 +7,7 @@ import {
   Download, Wallet, AlertTriangle, CalendarClock, CheckCircle2,
   ChevronLeft, ChevronRight, Search, List,
 } from 'lucide-react';
+import { hojeISO } from '../lib/hoje';
 
 interface PayablesReportProps {
   records: FinancialRecord[];
@@ -19,7 +20,7 @@ type View = 'RUBRIC' | 'SUPPLIER' | 'MONTH' | 'ENTRIES';
 
 const brl = (v: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(v || 0);
 const brl0 = (v: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(v || 0);
-const todayISO = () => new Date().toISOString().slice(0, 10);
+const todayISO = () => hojeISO();
 const fmtDate = (iso?: string) => {
   if (!iso) return '—';
   const [y, m, d] = iso.slice(0, 10).split('-');

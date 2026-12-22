@@ -99,12 +99,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentPage, onNavigate, curre
           <X size={18} />
         </button>
         <div className="cursor-pointer flex items-center gap-3 mb-1 relative z-10 w-full" onClick={() => onNavigate('dashboard')}>
-          <div className="h-10 w-10 bg-mirai-lime text-mirai-ink rounded-xl flex-shrink-0 flex items-center justify-center font-display font-bold text-lg">M</div>
-          {!collapsed && (
-          <div className="transition-opacity duration-200 min-w-0">
-             <h1 className="font-display text-lg font-semibold tracking-tight text-white leading-none">Mirai <span className="text-mirai-lime">Finance</span></h1>
-             <p className="text-[11px] text-[#9aa89c] mt-1 tracking-wide">MirAI Consult</p>
-          </div>
+          {/* Menu recolhido: a logo não cabe, fica a inicial. */}
+          {collapsed ? (
+            <div className="h-10 w-10 bg-mirai-lime text-mirai-ink rounded-xl flex-shrink-0 flex items-center justify-center font-display font-bold text-lg">M</div>
+          ) : (
+            <div className="transition-opacity duration-200 min-w-0">
+              <img src="/logo-white.png" alt="MirAI" className="h-8 w-auto" />
+              <p className="font-display text-[11px] font-semibold text-mirai-lime mt-1.5 tracking-[0.2em] uppercase">Finance</p>
+            </div>
           )}
         </div>
       </div>

@@ -3,9 +3,8 @@ import { FinancialRecord, TransactionType, TransactionStatus, ChartOfAccount, Re
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, Cell, AreaChart, Area, Line, PieChart, Pie, ComposedChart, LineChart, ReferenceLine } from 'recharts';
 import { ArrowUpCircle, ArrowDownCircle, AlertCircle, Bot, FileText, PieChart as PieIcon, DollarSign, Plus, X, Save, List, Hash, Tag, Search, Pencil, Trash2, Landmark, Tags, Grid3X3, CalendarRange, FileCheck, Filter, Upload, Download, ChevronDown, Wallet, ArrowRightLeft, LayoutDashboard, ChevronRight, Eye, EyeOff, Calendar, ArrowUpRight, ArrowDownRight, Minus, Settings2, Check, Copy, RefreshCw, BarChart3, TrendingDown, Sparkles, CreditCard, Clock, CalendarClock, Lock, CheckSquare, Square, CheckCircle2, Calculator, Split, Building, Edit3, Table, BookTemplate, BookOpen, ArrowUp, ArrowDown, ArrowUpDown, Users, Package, Barcode } from 'lucide-react';
 import * as XLSX from 'xlsx';
-import { generateFinancialInsight } from '../services/geminiService';
 import { supabase } from '../lib/supabaseClient';
-import { gravar } from '../lib/gravar';
+import { SEM_LINHA_ALTERADA, camposAlterados, gravar } from '../lib/gravar';
 import { useExcluirCobrancas } from './useExcluirCobrancas';
 import { CashEvolutionByBank } from './finance/CashEvolutionByBank';
 import { DateRangeFilter, presetRange, inRange, type DateRange } from './DateRangeFilter';
@@ -23,6 +22,8 @@ import { CompensacaoModal } from './CompensacaoModal';
 import { asaasSyncExtrato } from '../services/asaasService';
 import { contaAsaas, haQuanto, podeReceberMovimento } from '../lib/conciliacao';
 import { montarLista, resumoTarifas } from '../lib/listaDoDia';
+import { hojeISO, mesAtualISO } from '../lib/hoje';
+import { saldoAntesDe } from '../lib/saldo';
 
 interface FinanceDashboardProps {
   records: FinancialRecord[];
@@ -170,8 +171,6 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({
   const [isPeriodMenuOpen, setIsPeriodMenuOpen] = useState(false);
   const periodMenuRef = useRef<HTMLDivElement>(null);
 
-  const [insight, setInsight] = useState<string>('');
-  const [loadingInsight, setLoadingInsight] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Import Menu State
@@ -300,7 +299,7 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({
       amount: 0,
       type: TransactionType.EXPENSE,
       status: TransactionStatus.PENDING,
-      dueDate: new Date().toISOString().split('T')[0],
+      dueDate: hojeISO(),
       rubricId: '',
       revenueTypeId: '',
       bankId: '',
@@ -452,7 +451,7 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({
         for (let i = 0; i < count; i++) {
             // Dia 31 em mês mais curto vira o último dia: o Date empurraria a
             // parcela para o mês seguinte, e novembro ficaria sem parcela no DRE.
-            const [y, m, d] = (newRecord.dueDate || new Date().toISOString().slice(0, 10)).split('-').map(Number);
+            const [y, m, d] = (newRecord.dueDate || hojeISO()).split('-').map(Number);
             const dia = Math.min(d, new Date(y, m + i, 0).getDate());
             const dateStr = new Date(y, m - 1 + i, dia).toISOString().split('T')[0];
 
@@ -788,7 +787,7 @@ const newRecords: FinancialRecord[] = [];
             
 
             const parseDate = (str: string) => {
-                if (!str) return new Date().toISOString().split('T')[0];
+                if (!str) return hojeISO();
                 if (str.includes('/')) {
                     const parts = str.split('/');
                     if (parts.length === 3) {
@@ -798,7 +797,7 @@ const newRecords: FinancialRecord[] = [];
                 } else if (str.includes('-')) {
                     return str; // Already ISO-ish
                 }
-                return new Date().toISOString().split('T')[0];
+                return hojeISO();
             }
             const parseAmount = (raw: string) => {
                if (!raw) return 0;
@@ -1346,7 +1345,7 @@ const newRecords: FinancialRecord[] = [];
       ? (products.find(p => p.id === newRecord.product_id)?.name || 'Receita')
       : (chartOfAccounts.find(c => c.id === newRecord.rubricId)?.rubricName || 'Geral');
     const baseDescription = newRecord.description || 'Nova Transação';
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = hojeISO();
 
     // Prepare revenue split payload if applicable
     const splitPayload = (newRecord.type === TransactionType.INCOME && newRecord.split_revenue && newRecord.split_revenue.length > 0)
@@ -1493,22 +1492,21 @@ const newRecords: FinancialRecord[] = [];
                 ...(original.asaas_payment_id ? { product_manual: true } : {}),
             };
 
-            console.log('[DEBUG EDIT] newRecord.amount:', newRecord.amount, 'type:', typeof newRecord.amount);
-            console.log('[DEBUG EDIT] finalAmount:', finalAmount, 'calculatedAmount:', calculatedAmount);
-            console.log('[DEBUG EDIT] transactionToSave.amount:', transactionToSave.amount);
-            console.log('[DEBUG EDIT] finalRecord.amount:', finalRecord.amount);
-            console.log('[DEBUG EDIT] original.amount:', original.amount);
-
             setRecords(prev => prev.map(rec => rec.id === editingTransactionId ? finalRecord : rec));
             if (!isMockUser) {
-                try { 
-                    // Remover campos que nao devem ser enviados no UPDATE para evitar rejeicao do Supabase
-                    const { id: _id, tenant_id: _tid, created_at: _ca, ...updatePayload } = finalRecord as any;
-                    console.log('[DEBUG] Update payload amount:', updatePayload.amount);
-                    console.log('[DEBUG] editingTransactionId:', editingTransactionId);
-                    const result = await supabase.from('financial_records').update(updatePayload).eq('id', editingTransactionId);
-
-                    if (result.error) throw result.error;
+                try {
+                    // Só vai ao banco o que mudou neste formulário. Antes ia a linha
+                    // inteira, com o que estava na tela: se o webhook tivesse dado
+                    // baixa na cobrança com o formulário aberto, salvar devolvia
+                    // o status antigo por cima.
+                    const { id: _id, tenant_id: _tid, created_at: _ca, ...completo } = finalRecord as any;
+                    const mudou = camposAlterados(original, completo);
+                    if (Object.keys(mudou).length > 0) {
+                        const result = await supabase.from('financial_records').update(mudou).eq('id', editingTransactionId).select('id');
+                        if (result.error) throw result.error;
+                        // Sem erro e sem linha alterada: o lançamento sumiu ou a sessão é de outra empresa.
+                        if (!result.data?.length) throw new Error(SEM_LINHA_ALTERADA);
+                    }
                 } 
                 catch (error: any) {
                     // Volta a linha ao que está no banco e mantém o formulário aberto.
@@ -1612,7 +1610,7 @@ const newRecords: FinancialRecord[] = [];
                 companyId: firstInstallment.companyId,
                 category: firstInstallment.category,
                 amount: totalAmount,
-                dueDate: new Date().toISOString().split('T')[0],
+                dueDate: hojeISO(),
                 status: TransactionStatus.PENDING,
                 paymentDate: undefined,
             });
@@ -1648,8 +1646,8 @@ const newRecords: FinancialRecord[] = [];
   };
   const rubricSplitTotal = rubricSplit.reduce((acc, sp) => acc + (Number(sp.amount) || 0), 0);
 
-  const resetTransactionForm = () => { setNewRecord({ description: '', amount: 0, type: TransactionType.EXPENSE, status: TransactionStatus.PENDING, dueDate: new Date().toISOString().split('T')[0], rubricId: '', revenueTypeId: '', bankId: '', companyId: '', split_revenue: [] }); setInstallmentCount(1); setAmountDistribution('TOTAL'); setInstallmentsPreview([]); setEditingTransactionId(null); setRubricSplit([]);  }
-  const handleStatusChange = async (id: string, newStatus: TransactionStatus) => { const now = new Date().toISOString().split('T')[0]; const record = records.find(r => r.id === id); const updates: any = { status: newStatus }; if (record && newStatus === TransactionStatus.PAID && !record.paymentDate) { updates.paymentDate = now; } setRecords(prev => prev.map(r => { if (r.id === id) { return { ...r, ...updates }; } return r; })); if (!isMockUser) { const ok = await gravar(supabase.from('financial_records').update(updates).eq('id', id), 'atualizar o status do lançamento'); if (!ok && record) setRecords(prev => prev.map(r => r.id === id ? record : r)); } };
+  const resetTransactionForm = () => { setNewRecord({ description: '', amount: 0, type: TransactionType.EXPENSE, status: TransactionStatus.PENDING, dueDate: hojeISO(), rubricId: '', revenueTypeId: '', bankId: '', companyId: '', split_revenue: [] }); setInstallmentCount(1); setAmountDistribution('TOTAL'); setInstallmentsPreview([]); setEditingTransactionId(null); setRubricSplit([]);  }
+  const handleStatusChange = async (id: string, newStatus: TransactionStatus) => { const now = hojeISO(); const record = records.find(r => r.id === id); const updates: any = { status: newStatus }; if (record && newStatus === TransactionStatus.PAID && !record.paymentDate) { updates.paymentDate = now; } setRecords(prev => prev.map(r => { if (r.id === id) { return { ...r, ...updates }; } return r; })); if (!isMockUser) { const ok = await gravar(supabase.from('financial_records').update(updates).eq('id', id), 'atualizar o status do lançamento'); if (!ok && record) setRecords(prev => prev.map(r => r.id === id ? record : r)); } };
 
   // ... (Bulk actions unchanged) ...
   const handleSelectAll = (filteredRecords: FinancialRecord[]) => { if (selectedRecordIds.size === filteredRecords.length && filteredRecords.length > 0) { setSelectedRecordIds(new Set()); } else { setSelectedRecordIds(new Set(filteredRecords.map(r => r.id))); } };
@@ -1660,7 +1658,7 @@ const newRecords: FinancialRecord[] = [];
   };
   const handleBulkStatusChange = async (status: TransactionStatus) => {
     const idsToUpdate = Array.from(selectedRecordIds);
-    const now = new Date().toISOString().split('T')[0];
+    const now = hojeISO();
     
     if (!isMockUser) {
       // Process in batches of 1000
@@ -1945,7 +1943,7 @@ const newRecords: FinancialRecord[] = [];
    */
   const projectedRecords = useMemo(() => {
     if (!subscriptions.length) return [] as FinancialRecord[];
-    const mesAtual = new Date().toISOString().slice(0, 7);
+    const mesAtual = mesAtualISO();
     const fim = [
       shiftMonthKey(mesAtual, 24),
       `${primaryPeriod.year}-12`,
@@ -2161,7 +2159,6 @@ const newRecords: FinancialRecord[] = [];
       compareKeys: isCompareEnabled ? comparePeriod.months.map(m => `${comparePeriod.year}-${String(m).padStart(2, '0')}`) : [],
   });
 
-  const handleGenerateInsight = async () => { setLoadingInsight(true); const result = await generateFinancialInsight(validRecords); setInsight(result); setLoadingInsight(false); };
 
   const renderTransactionTable = (customRecords?: FinancialRecord[], isValidationMode: boolean = false) => {
     const recordsToShow = customRecords || (isValidationMode ? pendingValidationRecords : validRecords);
@@ -2276,11 +2273,9 @@ const newRecords: FinancialRecord[] = [];
       const contaSaldo = reconFilterBank === 'ALL'
         ? banks.find(b => (b.name || '').trim().toLowerCase() === 'asaas')
         : banks.find(b => b.id === reconFilterBank);
+      // Sem data inicial no filtro, parte do saldo inicial cadastrado.
       const saldoInicial = contaSaldo
-        ? (Number(contaSaldo.initialBalance) || 0) + records
-            .filter(r => r.bankId === contaSaldo.id && r.status === TransactionStatus.PAID
-              && !!reconRange.from && (r.paymentDate || r.dueDate || '') < reconRange.from)
-            .reduce((a, r) => a + (r.amount || 0), 0)
+        ? (reconRange.from ? saldoAntesDe(records, contaSaldo, reconRange.from) : (Number(contaSaldo.initialBalance) || 0))
         : 0;
       let acc = saldoInicial;
       chronological.forEach(r => { acc += (r.amount || 0); runningBalance.set(r.id, acc); });
@@ -2291,7 +2286,7 @@ const newRecords: FinancialRecord[] = [];
       // Saldo realizado: só o que já está na conta, no dia em que caiu (data do
       // pagamento, que nas cobranças é a do crédito no Asaas). Pendente e
       // atrasado ficam no previsto. Linha de data futura mostra o saldo de hoje.
-      const hojeISO = new Date().toISOString().slice(0, 10);
+      const hojeDia = hojeISO();
       const movConta = contaSaldo
         ? records
             .filter(r => r.bankId === contaSaldo.id && r.status === TransactionStatus.PAID)
@@ -2303,7 +2298,7 @@ const newRecords: FinancialRecord[] = [];
       let somaConta = saldoInicial;
       movConta.forEach(m => { somaConta += m.v; acumConta.push({ d: m.d, s: somaConta }); });
       const saldoRealizadoAte = (dia: string) => {
-        const ate = dia || hojeISO;
+        const ate = dia || hojeDia;
         let lo = 0, hi = acumConta.length - 1, achado = saldoInicial;
         while (lo <= hi) {
           const meio = (lo + hi) >> 1;
@@ -2323,8 +2318,8 @@ const newRecords: FinancialRecord[] = [];
         let soma = 0;
         return lista.map(m => ({ d: m.d, s: (soma += m.v) }));
       };
-      const futuros = acumular(naoPagos.filter(m => m.d >= hojeISO));
-      const atrasados = acumular(naoPagos.filter(m => m.d < hojeISO));
+      const futuros = acumular(naoPagos.filter(m => m.d >= hojeDia));
+      const atrasados = acumular(naoPagos.filter(m => m.d < hojeDia));
       const somaAte = (lista: { d: string; s: number }[], dia: string) => {
         let lo = 0, hi = lista.length - 1, achado = 0;
         while (lo <= hi) {
@@ -2335,8 +2330,8 @@ const newRecords: FinancialRecord[] = [];
       };
       const saldoAte = (dia: string) => saldoRealizadoAte(dia) + somaAte(futuros, dia);
       const atrasoAte = (dia: string) => somaAte(atrasados, dia);
-      const fimPeriodo = reconRange.to || (naoPagos.length ? naoPagos[naoPagos.length - 1].d : hojeISO);
-      const saldoRealizadoFinal = saldoAte(fimPeriodo > hojeISO ? fimPeriodo : hojeISO);
+      const fimPeriodo = reconRange.to || (naoPagos.length ? naoPagos[naoPagos.length - 1].d : hojeDia);
+      const saldoRealizadoFinal = saldoAte(fimPeriodo > hojeDia ? fimPeriodo : hojeDia);
       const atrasoFinal = atrasoAte(fimPeriodo);
       const colunas = 9 + (mostrarPrevisto ? 1 : 0);
 

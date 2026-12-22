@@ -6,15 +6,20 @@
  * com os comentários de quem fecha. "Gerar PDF" imprime só o relatório: no
  * diálogo do navegador, escolher "Salvar como PDF".
  *
- * Os números são os do sistema na hora em que a tela abre; o mês não é
- * travado. Os comentários ficam guardados neste navegador, por empresa e mês.
+ * Os números são os do sistema na hora em que a tela abre. "Fechar o mês"
+ * trava o que o DRE mostra daquele mês (valor, data, rubrica, rateio): quem
+ * tentar mudar recebe o aviso do banco, e para corrigir é preciso reabrir.
+ * Baixa e conciliação continuam valendo. O comentário e o fechamento ficam no
+ * banco (tabela fechamentos), para todo mundo da empresa.
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, CalendarRange, FileDown, Info, Landmark, TrendingUp, Users } from 'lucide-react';
+import { AlertTriangle, CalendarRange, FileDown, Info, Landmark, Lock, LockOpen, TrendingUp, Users } from 'lucide-react';
 import { Bank, ChartOfAccount, Company, FinancialRecord, Product, RevenueType, Subscription } from '../types';
 import { supabase } from '../lib/supabaseClient';
+import { gravar } from '../lib/gravar';
+import { dataDoLancamento } from '../lib/dataLancamento';
 import { montarDRE, NoDRE } from '../lib/dre';
 import { itensMensageriaDRE } from '../lib/mensageria';
 import { projectSubscriptions } from '../lib/subscriptionProjection';
@@ -22,6 +27,7 @@ import { SystemOverride, shiftMes } from '../lib/clientMovement';
 import {
   MESES_PT, atrasadosNoFim, caixaDoMes, clientesDoMes, mesParaFechar, nomeDoMes, ultimoDia,
 } from '../lib/fechamento';
+import { mesAtualISO } from '../lib/hoje';
 
 interface Props {
   records: FinancialRecord[];
@@ -62,9 +68,86 @@ export const FechamentoMensal: React.FC<Props> = ({
   const [overrides, setOverrides] = useState<SystemOverride[]>([]);
   const chaveComentario = `fechamento:${tenantId || 'default'}:${mes}`;
   const [comentario, setComentario] = useState('');
+  /** Quando o mês foi fechado (nulo: aberto). */
+  const [fechadoEm, setFechadoEm] = useState<string | null>(null);
+  const [carregado, setCarregado] = useState(false);
+  const [ocupado, setOcupado] = useState(false);
+  /** O comentário como está no banco: só grava quando o texto difere dele. */
+  const gravado = useRef('');
 
-  useEffect(() => { setComentario(localStorage.getItem(chaveComentario) || ''); }, [chaveComentario]);
-  useEffect(() => { localStorage.setItem(chaveComentario, comentario); }, [comentario, chaveComentario]);
+  // Comentário e situação do mês vêm do banco. Antes o comentário ficava só
+  // no navegador de quem escreveu; o que estiver lá entra como ponto de
+  // partida quando o banco ainda não tem nada para o mês.
+  useEffect(() => {
+    if (!tenantId) return;
+    let vivo = true;
+    setCarregado(false);
+    supabase.from('fechamentos').select('comentario, fechado_em')
+      .eq('tenant_id', tenantId).eq('mes', mes).maybeSingle()
+      .then(({ data, error }) => {
+        if (!vivo) return;
+        if (error) console.warn('fechamentos:', error.message);
+        let doNavegador = '';
+        try { doNavegador = localStorage.getItem(chaveComentario) || ''; } catch { /* sem armazenamento */ }
+        gravado.current = data?.comentario || '';
+        setComentario(data?.comentario || doNavegador);
+        setFechadoEm(data?.fechado_em || null);
+        setCarregado(true);
+      });
+    return () => { vivo = false; };
+  }, [tenantId, mes, chaveComentario]);
+
+  // Grava o comentário um segundo depois de a pessoa parar de digitar.
+  useEffect(() => {
+    if (!tenantId || !carregado || fechadoEm || comentario === gravado.current) return;
+    const espera = setTimeout(async () => {
+      const texto = comentario;
+      const { error } = await supabase.from('fechamentos')
+        .upsert({ tenant_id: tenantId, mes, comentario: texto }, { onConflict: 'tenant_id,mes' });
+      if (error) { console.warn('comentário do fechamento:', error.message); return; }
+      gravado.current = texto;
+      try { localStorage.removeItem(chaveComentario); } catch { /* sem armazenamento */ }
+    }, 1000);
+    return () => clearTimeout(espera);
+  }, [comentario, tenantId, mes, carregado, fechadoEm, chaveComentario]);
+
+  const aClassificar = useMemo(
+    () => records.filter(r => r.needsValidation && dataDoLancamento(r).startsWith(mes)).length,
+    [records, mes],
+  );
+
+  const fecharMes = async () => {
+    if (!tenantId || ocupado) return;
+    const aviso = aClassificar > 0
+      ? `\n\nAtenção: há ${aClassificar} lançamento(s) deste mês ainda a classificar. Depois de fechado, só dá para classificar reabrindo.`
+      : '';
+    if (!window.confirm(
+      `Fechar ${nomeDoMes(mes).toLowerCase()}?\n\nNinguém poderá criar, apagar nem mudar valor, data, rubrica ou rateio dos lançamentos deste mês. ` +
+      `Dar baixa e conciliar continuam funcionando. Você pode reabrir depois.${aviso}`,
+    )) return;
+    setOcupado(true);
+    const ok = await gravar(
+      supabase.from('fechamentos').upsert(
+        { tenant_id: tenantId, mes, comentario, fechado_em: new Date().toISOString() },
+        { onConflict: 'tenant_id,mes' },
+      ),
+      'fechar o mês',
+    );
+    if (ok) { gravado.current = comentario; setFechadoEm(new Date().toISOString()); }
+    setOcupado(false);
+  };
+
+  const reabrirMes = async () => {
+    if (!tenantId || ocupado) return;
+    if (!window.confirm(`Reabrir ${nomeDoMes(mes).toLowerCase()}? Os lançamentos do mês voltam a poder ser alterados.`)) return;
+    setOcupado(true);
+    const ok = await gravar(
+      supabase.from('fechamentos').update({ fechado_em: null }).eq('tenant_id', tenantId).eq('mes', mes),
+      'reabrir o mês',
+    );
+    if (ok) setFechadoEm(null);
+    setOcupado(false);
+  };
 
   useEffect(() => {
     if (!tenantId) return;
@@ -93,7 +176,7 @@ export const FechamentoMensal: React.FC<Props> = ({
   // ---- Resultado: a mesma conta do DRE Gerencial ----
   const dre = useMemo(() => {
     const validos = records.filter(r => !r.needsValidation);
-    const atual = new Date().toISOString().slice(0, 7);
+    const atual = mesAtualISO();
     const previstos = mes >= atual
       ? projectSubscriptions(subscriptions, records, { fromMonth: atual, toMonth: mes })
       : [];
@@ -151,10 +234,13 @@ export const FechamentoMensal: React.FC<Props> = ({
           <h1 className="text-2xl font-bold text-gray-900">{nomeDoMes(mes)}</h1>
           <p className="text-sm text-gray-600">{nomeEmpresa}</p>
         </div>
-        <p className="text-[10px] text-gray-500 text-right">
-          Gerado em {new Date().toLocaleDateString('pt-BR')}<br />
-          Números do sistema nesta data
-        </p>
+        <div className="text-right">
+          <img src="/logo-color.png" alt="MirAI" className="h-8 ml-auto mb-1" />
+          <p className="text-[10px] text-gray-500">
+            Gerado em {new Date().toLocaleDateString('pt-BR')}<br />
+            {fechadoEm ? `Mês fechado em ${new Date(fechadoEm).toLocaleDateString('pt-BR')}` : 'Números do sistema nesta data (mês aberto)'}
+          </p>
+        </div>
       </div>
 
       {/* Resumo */}
@@ -310,10 +396,13 @@ export const FechamentoMensal: React.FC<Props> = ({
         )
       ) : (
         <Secao titulo="Comentários para os sócios" icone={<Info size={16} />} impressao={false}
-          nota="Entra no PDF. Fica guardado neste navegador para este mês.">
-          <textarea value={comentario} onChange={e => setComentario(e.target.value)} rows={6}
-            placeholder="O que explica o resultado do mês, o que preocupa, o que vem pela frente…"
-            className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-mcsystem-300" />
+          nota={fechadoEm ? 'Entra no PDF. Mês fechado: reabra para mudar o comentário.' : 'Entra no PDF. Fica gravado no sistema, para todos da empresa.'}>
+          <div className="px-3">
+            <textarea value={comentario} onChange={e => setComentario(e.target.value)} rows={6}
+              readOnly={!!fechadoEm} disabled={!carregado}
+              placeholder="O que explica o resultado do mês, o que preocupa, o que vem pela frente…"
+              className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-mcsystem-300 read-only:bg-gray-50 read-only:text-gray-600" />
+          </div>
         </Secao>
       )}
     </div>
@@ -333,12 +422,38 @@ export const FechamentoMensal: React.FC<Props> = ({
             <CalendarRange size={16} className="text-mcsystem-500" />
             <input type="month" value={mes} onChange={e => e.target.value && setMes(e.target.value)} className="outline-none bg-transparent" />
           </label>
+          {tenantId && carregado && (fechadoEm ? (
+            <button onClick={reabrirMes} disabled={ocupado}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold border border-gray-300 text-gray-700 bg-white rounded-lg hover:bg-gray-50 disabled:opacity-50">
+              <LockOpen size={16} /> Reabrir mês
+            </button>
+          ) : (
+            <button onClick={fecharMes} disabled={ocupado}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold border border-mcsystem-500 text-mcsystem-700 bg-white rounded-lg hover:bg-mcsystem-50 disabled:opacity-50">
+              <Lock size={16} /> Fechar mês
+            </button>
+          ))}
           <button onClick={gerarPDF}
             className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold bg-mcsystem-500 text-white rounded-lg shadow-sm hover:bg-mcsystem-400">
             <FileDown size={16} /> Gerar PDF
           </button>
         </div>
       </div>
+
+      {fechadoEm ? (
+        <div className="flex items-start gap-2 px-4 py-3 rounded-lg border border-mcsystem-200 bg-mcsystem-50 text-sm text-mcsystem-700">
+          <Lock size={16} className="mt-0.5 flex-shrink-0" />
+          <p>
+            <b>Mês fechado em {new Date(fechadoEm).toLocaleDateString('pt-BR')}.</b> Valor, data, rubrica e rateio dos lançamentos
+            deste mês estão travados. Baixa e conciliação continuam valendo; para corrigir, reabra o mês.
+          </p>
+        </div>
+      ) : aClassificar > 0 && (
+        <div className="flex items-start gap-2 px-4 py-3 rounded-lg border border-amber-200 bg-amber-50 text-sm text-amber-800">
+          <AlertTriangle size={16} className="mt-0.5 flex-shrink-0" />
+          <p>Há <b>{aClassificar}</b> lançamento(s) deste mês a classificar. Eles ficam fora do resultado até serem classificados.</p>
+        </div>
+      )}
 
       {relatorio(false)}
 

@@ -9,6 +9,7 @@ import {
   Search, Download, AlertTriangle, CalendarClock, CheckCircle2, Layers,
   X, ChevronDown, ChevronLeft, ChevronRight, Users, FileBarChart,
 } from 'lucide-react';
+import { hojeISO } from '../lib/hoje';
 
 interface ReportsModuleProps {
   records: FinancialRecord[];
@@ -51,7 +52,7 @@ type Flow = 'INCOME' | 'EXPENSE' | 'BOTH';
 
 const brl = (v: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(v || 0);
 const fmtDate = (iso?: string) => (iso ? iso.slice(0, 10).split('-').reverse().join('/') : '—');
-const todayISO = () => new Date().toISOString().slice(0, 10);
+const todayISO = () => hojeISO();
 
 /** Dias entre hoje e a data (negativo = já passou). */
 const daysUntil = (iso?: string) => {

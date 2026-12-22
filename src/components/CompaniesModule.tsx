@@ -6,6 +6,7 @@ import { gravar } from '../lib/gravar';
 import { useExcluirCobrancas } from './useExcluirCobrancas';
 import { ClientNotificationsModal } from './ClientNotificationsModal';
 import { lookupCnpj, isCnpjComplete, maskCnpj } from '../lib/lookup';
+import { hojeISO } from '../lib/hoje';
 
 interface CompaniesModuleProps {
   companies: Company[];
@@ -305,7 +306,7 @@ export const CompaniesModule: React.FC<CompaniesModuleProps> = ({
   // --- HANDLERS: FINANCE ---
   const handleOpenFinModal = (record?: FinancialRecord) => {
       if (record) { setEditingFinId(record.id); setFinForm(record); } 
-      else { setEditingFinId(null); setFinForm({ description: '', amount: 0, type: TransactionType.INCOME, status: TransactionStatus.PENDING, dueDate: new Date().toISOString().split('T')[0], bankId: banks[0]?.id || '' }); }
+      else { setEditingFinId(null); setFinForm({ description: '', amount: 0, type: TransactionType.INCOME, status: TransactionStatus.PENDING, dueDate: hojeISO(), bankId: banks[0]?.id || '' }); }
       setIsFinModalOpen(true);
   };
   const handleSaveFinance = async (e: React.FormEvent) => {

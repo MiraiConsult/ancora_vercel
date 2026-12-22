@@ -16,6 +16,7 @@ import { BillingProjection } from './BillingProjection';
 import { ChargeShareModal } from './ChargeShareModal';
 import { InvoiceModal } from './InvoiceModal';
 import { CYCLE_OPTIONS, cycleLabel, cycleStep } from '../lib/cycles';
+import { hojeISO } from '../lib/hoje';
 
 interface BillingModuleProps {
   companies: Company[];
@@ -43,7 +44,7 @@ const fmtDate = (iso?: string) => (iso ? iso.slice(0, 10).split('-').reverse().j
 const formatBRL = (v: number) =>
   new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(v || 0);
 
-const todayISO = () => new Date().toISOString().slice(0, 10);
+const todayISO = () => hojeISO();
 
 const addDaysISO = (iso: string, days: number) => {
   const d = new Date(iso + 'T00:00:00Z');

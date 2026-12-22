@@ -4,6 +4,7 @@ import { Bank, ChartOfAccount, Company, FinancialRecord, Product } from '../type
 import { supabase } from '../lib/supabaseClient';
 import { gravar } from '../lib/gravar';
 import { dataDoLancamento } from '../lib/dataLancamento';
+import { saldoDaConta } from '../lib/saldo';
 import {
   contaSugerida, contasDeCompensacao, contrapartidasPossiveis, rubricaDoProduto, saldoDepois,
 } from '../lib/compensacao';
@@ -88,9 +89,7 @@ export const CompensacaoModal: React.FC<Props> = ({
   const somaContrapartidas = Math.round((somaEscolhidos + somaNovos) * 100) / 100;
 
   const conta = banks.find(b => b.id === contaId);
-  const saldoAtual = records
-    .filter(r => r.bankId === contaId && r.status === 'Pago')
-    .reduce((a, r) => a + (Number(r.amount) || 0), 0) + (Number(conta?.initialBalance) || 0);
+  const saldoAtual = saldoDaConta(records, conta);
   const saldoFinal = saldoDepois(saldoAtual, l, valorNum, somaContrapartidas);
 
   const produtoKaivaa = products.find(p => /kaivaa/i.test(p.name));

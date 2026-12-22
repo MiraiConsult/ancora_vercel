@@ -12,6 +12,8 @@ import { supabase } from '../lib/supabaseClient';
 import { dataDoLancamento } from '../lib/dataLancamento';
 import { abateDespesa, rubricasDeDespesa } from '../lib/abateDespesa';
 import { paraDRE } from '../lib/acordoDRE';
+import { mesAtualISO } from '../lib/hoje';
+import { saldoDaConta } from '../lib/saldo';
 
 interface OverviewDashboardProps {
   records: FinancialRecord[];
@@ -372,8 +374,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({ records, p
     const conta = banks.find(b => b.asaas_balance_at) || banks.find(b => (b.name || '').trim().toLowerCase() === 'asaas');
     if (!conta) return null;
     const movimentos = records.filter(r => r.bankId === conta.id);
-    const calculado = (conta.initialBalance || 0)
-      + movimentos.filter(r => (r.status as string) === 'Pago').reduce((a, r) => a + (r.amount || 0), 0);
+    const calculado = saldoDaConta(records, conta);
     return {
       conta,
       valor: conta.asaas_balance ?? calculado,
@@ -388,7 +389,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({ records, p
    * MDT soma mensalidades e acordos, que são as duas receitas dele.
    */
   const sistemasResumo = useMemo(() => {
-    const mesAtual = new Date().toISOString().slice(0, 7);
+    const mesAtual = mesAtualISO();
     const ultimos = Array.from({ length: 5 }, (_, i) => shiftMes(mesAtual, i - 4));
     const defs = [
       { key: 'HG', nome: 'Hello Growth', produtos: ['hellogrowth', 'hellorating'], nota: 'Faturamento' },

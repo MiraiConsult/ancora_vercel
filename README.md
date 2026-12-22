@@ -1,134 +1,49 @@
-# 🎯 Ancóra - Sistema de Gestão Empresarial
+# MirAI Finance (Ancóra)
 
-Sistema completo de gestão empresarial com módulos de gestão financeira, comercial (CRM), tarefas, compromissos e muito mais.
+Sistema financeiro da MirAI Consult: cobranças e pagamentos pelo Asaas, lançamentos, conciliação do extrato, DRE gerencial e fechamento do mês. Desde 22/12/2026 só a MirAI Consult usa o sistema.
 
-## 🚀 Tecnologias
+## Como é feito
 
-- **Frontend**: React 19 + TypeScript + Vite
-- **UI**: TailwindCSS + Lucide Icons
-- **Gráficos**: Recharts
-- **Backend**: Supabase (PostgreSQL)
-- **IA**: Google Gemini (opcional)
-- **Deploy**: Vercel
+- **Tela**: React 19 + TypeScript + Vite, Tailwind compilado no build. Publicada pela Vercel a cada push na `main`.
+- **Banco e login**: Supabase (projeto `ajdqvacuudavitiehopy`). Cada tabela é protegida por empresa (RLS).
+- **Asaas**: quatro funções do Supabase em `supabase/functions/`.
+  - `asaas-proxy`: tudo que a tela pede ao Asaas (cobrança, assinatura, PIX, TED, boleto). A chave do Asaas fica só aqui.
+  - `asaas-webhook`: recebe os avisos do Asaas (cobrança paga, transferência feita).
+  - `asaas-sync`: lê o extrato a cada 5 minutos e a conta inteira de hora em hora.
+  - `asaas-transfer-approval`: segunda conferência de saque, chamada pelo Asaas quando a validação de saque está ligada no painel dele.
+- **Outras funções**: `alerts-generate` (alertas diários do sino), `kaivaa-repasses` (repasses do MDT) e `uso-anthropic` (gasto de IA por chave; precisa do segredo `ANTHROPIC_ADMIN_KEY`).
 
-## 📦 Estrutura do Projeto
+## Regras que valem para o sistema todo
 
-```
-ancora/
-├── src/
-│   ├── components/        # Componentes React
-│   ├── lib/              # Configurações (Supabase, etc)
-│   ├── services/         # Serviços (Gemini, etc)
-│   ├── data/             # Dados estáticos
-│   ├── App.tsx           # Componente principal
-│   ├── types.ts          # Definições TypeScript
-│   ├── constants.ts      # Constantes do sistema
-│   └── index.tsx         # Entry point
-├── index.html            # HTML principal
-├── package.json          # Dependências
-├── tsconfig.json         # Config TypeScript
-├── vite.config.ts        # Config Vite
-├── vercel.json           # Config Vercel
-├── .env.example          # Exemplo de variáveis de ambiente
-├── DEPLOY.md             # Guia de deploy completo
-└── README.md             # Este arquivo
-```
+- **Visão de caixa, uma data por lançamento**: o mês do lançamento é o do DRE (`src/lib/dataLancamento.ts`).
+- **"Hoje" é o dia em São Paulo**: sempre `hojeISO()` de `src/lib/hoje.ts`, nunca `new Date().toISOString()`.
+- **Saldo de conta**: sempre `saldoDaConta()` de `src/lib/saldo.ts` (saldo inicial + o que já caiu na conta).
+- **Leitura do banco nas funções**: sempre `lerTudo()` de `supabase/functions/_shared/banco.ts`. A API corta em 1.000 linhas sem avisar.
+- **Um pedido de pagamento por lançamento**: garantido por índice único em `payment_intents`.
+- **Mês fechado fica travado**: tabela `fechamentos` e gatilho `travar_mes_fechado`. Baixa e conciliação continuam valendo.
+- **Histórico**: toda criação, alteração e exclusão das tabelas principais vai para a tabela `historico`.
 
-## 🛠️ Instalação Local
+## Rodar na máquina
 
-1. **Clone o repositório**:
-```bash
-git clone https://github.com/seu-usuario/ancora.git
-cd ancora
-```
-
-2. **Instale as dependências**:
 ```bash
 npm install
+npm run dev        # http://localhost:3000
+npm run check      # tipos + testes das regras
+npm run build      # o mesmo que a Vercel roda
 ```
 
-3. **Configure as variáveis de ambiente**:
-```bash
-cp .env.example .env.local
-```
+O endereço e a chave pública do Supabase estão em `src/lib/supabaseClient.ts`; não há `.env`.
 
-Edite `.env.local` e adicione suas credenciais do Supabase.
+## Verificação e publicação
 
-4. **Rode o projeto**:
-```bash
-npm run dev
-```
+- **A cada push** o GitHub roda tipos, testes e build ([.github/workflows/verificar.yml](.github/workflows/verificar.yml)). O build da Vercel roda os mesmos testes: com regra quebrada, a versão nova não vai ao ar.
+- **Testes das regras** ficam em `src/lib/__tests__/`. Regra nova entra com teste.
+- **Funções do Supabase**: o GitHub publica as que mudam ([.github/workflows/publicar-funcoes.yml](.github/workflows/publicar-funcoes.yml)) quando o secret `SUPABASE_ACCESS_TOKEN` existe no repositório. Sem ele o passo só avisa, e a publicação é pelo terminal:
+  `npx -y supabase@latest functions deploy <nome> --project-ref ajdqvacuudavitiehopy --use-api --yes`.
+  Com o secret, **dar push em `supabase/functions/` é publicar em produção**, inclusive o código que movimenta dinheiro.
+- **Mudanças de banco** ficam em `supabase/migrations/`, com o número de versão registrado no Supabase. O que apaga dados fica em `supabase/manual/`, para colar no SQL Editor.
 
-Acesse: `http://localhost:5173`
+## O que ainda não existe
 
-## 🌐 Deploy
-
-Veja o arquivo [DEPLOY.md](./DEPLOY.md) para instruções completas de como fazer deploy na Vercel.
-
-## 📋 Funcionalidades
-
-### 💼 Gestão Comercial (CRM)
-- Kanban de negociações
-- Gestão de empresas e contatos
-- Pipeline de vendas
-- Histórico de interações
-
-### 💰 Gestão Financeira
-- Lançamentos financeiros (receitas e despesas)
-- DRE (Demonstração do Resultado do Exercício)
-- Fluxo de Caixa
-- Evolução do Caixa por Banco
-- Plano de Contas
-- Importação/Exportação CSV
-- Categorização automática
-
-### 📅 Tarefas e Compromissos
-- Gestão de tarefas com status
-- Agenda de compromissos
-- Atribuição para usuários
-- Filtros e busca avançada
-
-### 👥 Gestão de Usuários
-- Multi-tenant (múltiplas empresas)
-- Controle de permissões
-- Perfis de usuário
-
-### 📊 Relatórios e Dashboards
-- Visão geral do negócio
-- Gráficos interativos
-- Análises de performance
-- Insights com IA (opcional)
-
-## 🔐 Segurança
-
-- Autenticação via Supabase Auth
-- Row Level Security (RLS) no banco de dados
-- Variáveis de ambiente para credenciais
-- HTTPS obrigatório em produção
-
-## 🤝 Contribuindo
-
-1. Fork o projeto
-2. Crie uma branch para sua feature (`git checkout -b feature/MinhaFeature`)
-3. Commit suas mudanças (`git commit -m 'Adiciona MinhaFeature'`)
-4. Push para a branch (`git push origin feature/MinhaFeature`)
-5. Abra um Pull Request
-
-## 📄 Licença
-
-Este projeto é proprietário e confidencial.
-
-## 📞 Suporte
-
-Para suporte, entre em contato através de: andressa_turella@hotmail.com
-
----
-
-Desenvolvido com ❤️ para TaxLab Inteligência Tributária LTDA
-
-## ✅ Verificação e publicação automáticas
-
-- **A cada push** o GitHub roda tipos, testes das regras e build ([.github/workflows/verificar.yml](.github/workflows/verificar.yml)). O build da Vercel roda os mesmos testes: com regra do DRE quebrada, o sistema novo não vai ao ar.
-- **Testes das regras** ficam em `src/lib/__tests__/` (acordo 20%, mensageria e ads, abatimento de despesa, data do lançamento, projeção de assinaturas, rateio do Asaas). Rodar na máquina: `npm test`.
-- **Funções do Supabase** (`supabase/functions/`) são publicadas pelo GitHub quando mudam ([.github/workflows/publicar-funcoes.yml](.github/workflows/publicar-funcoes.yml)). Depende do secret `SUPABASE_ACCESS_TOKEN` no repositório; sem ele o passo só avisa. Com ele, **dar push em `supabase/functions/` é publicar em produção**, inclusive o código que movimenta dinheiro.
-- **Mudanças de banco** ficam em `supabase/migrations/`, com o mesmo número de versão registrado no Supabase.
+- **Esquema base no repositório**: as migrações cobrem de dezembro de 2026 em diante. As tabelas originais foram criadas direto no Supabase, então não dá para montar um banco de teste só com o repo. Falta um `supabase db dump` (precisa de Docker) ou um branch do Supabase.
+- **Ambiente de teste**: tudo é testado em produção. As regras têm teste automático; as telas, não.

@@ -27,3 +27,26 @@ export async function gravar(
   avisar(`Não foi possível ${oQue}. Nada foi gravado.${detalhe ? `\n\nDetalhe: ${detalhe}` : ''}`);
   return false;
 }
+
+/** Aviso para a gravação que não deu erro mas também não alterou nenhuma linha. */
+export const SEM_LINHA_ALTERADA =
+  'O registro não foi encontrado: ele pode ter sido apagado, ou a sessão trocou de empresa. Recarregue a página.';
+
+const comparavel = (v: unknown) => (v === undefined || v === '' ? null : v);
+
+/**
+ * O que mudou de `antes` para `depois`, para mandar ao banco só isso.
+ *
+ * Gravar a linha inteira a partir do que está na tela desfaz o que o sync ou o
+ * webhook mudaram enquanto o formulário estava aberto. Campo que veio
+ * `undefined` não é mandado (é assim que o JSON já funciona); vazio e nulo são
+ * a mesma coisa (o banco guarda vazio como nulo).
+ */
+export function camposAlterados<T extends Record<string, any>>(antes: Partial<T>, depois: Partial<T>): Partial<T> {
+  const mudou: Record<string, unknown> = {};
+  for (const [campo, valor] of Object.entries(depois)) {
+    if (valor === undefined) continue;
+    if (JSON.stringify(comparavel(valor)) !== JSON.stringify(comparavel((antes as any)[campo]))) mudou[campo] = valor;
+  }
+  return mudou as Partial<T>;
+}

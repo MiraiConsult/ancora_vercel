@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { FinancialRecord, Supplier } from '../types';
 import { Barcode, X, Loader2, QrCode, KeyRound, Landmark } from 'lucide-react';
 import { asaasPayBill, asaasCreateTransfer } from '../services/asaasService';
+import { hojeISO } from '../lib/hoje';
 
 const brl = (v: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(Math.abs(v) || 0);
 const fmtDate = (iso?: string) => {
@@ -9,7 +10,7 @@ const fmtDate = (iso?: string) => {
   const [y, m, d] = iso.slice(0, 10).split('-');
   return `${d}/${m}/${y}`;
 };
-const todayISO = () => new Date().toISOString().slice(0, 10);
+const todayISO = () => hojeISO();
 const digits = (s: string) => (s || '').replace(/\D/g, '');
 
 export type PayMethod = 'BOLETO' | 'PIX_QR' | 'PIX_KEY' | 'TED';

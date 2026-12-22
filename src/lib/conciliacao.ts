@@ -1,6 +1,7 @@
 import { Bank, FinancialRecord, TransactionStatus } from '../types';
 import { dataDoLancamento } from './dataLancamento';
 import { isProjected } from './subscriptionProjection';
+import { saldoDaConta } from './saldo';
 
 /**
  * Conciliação do extrato do Asaas.
@@ -96,13 +97,10 @@ export const contaAsaas = (banks: Bank[]) =>
  */
 export function conferenciaSaldo(records: FinancialRecord[], banco: Bank | undefined, hoje: string) {
   if (!banco) return null;
-  const sistema = (Number(banco.initialBalance) || 0) + records
-    .filter(r => r.bankId === banco.id && r.status === TransactionStatus.PAID && !isProjected(r))
-    .filter(r => (r.paymentDate || r.dueDate || '').slice(0, 10) <= hoje)
-    .reduce((a, r) => a + (Number(r.amount) || 0), 0);
+  const sistema = saldoDaConta(records, banco, hoje);
   const real = banco.asaas_balance;
   const diferenca = real === null || real === undefined ? null : Math.round((sistema - Number(real)) * 100) / 100;
-  return { sistema: Math.round(sistema * 100) / 100, real: real ?? null, diferenca, lidoEm: banco.asaas_balance_at || null };
+  return { sistema, real: real ?? null, diferenca, lidoEm: banco.asaas_balance_at || null };
 }
 
 /** "agora", "há 3 min", "há 2 h", "há 3 dias". */

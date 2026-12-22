@@ -3,6 +3,7 @@ import { abateDespesa, rubricasDeDespesa } from './abateDespesa';
 import { MOVEMENT_SCOPES, SystemOverride, computeMovement, normName, shiftMes } from './clientMovement';
 import { dataDoLancamento } from './dataLancamento';
 import { isProjected } from './subscriptionProjection';
+import { dataDeCaixa } from './saldo';
 
 /**
  * Fechamento do mês: o que vai para os sócios além do DRE (que vem de lib/dre).
@@ -31,7 +32,6 @@ export const ultimoDia = (mes: string) => {
 export const mesParaFechar = (hoje = new Date()) => shiftMes(hoje.toISOString().slice(0, 7), -1);
 
 /** Data em que o dinheiro entrou ou saiu da conta. */
-const dataDeCaixa = (r: FinancialRecord) => String(r.paymentDate || r.dueDate || '').slice(0, 10);
 
 export interface CaixaConta {
   bankId: string;

@@ -15,6 +15,7 @@
  */
 
 import { FinancialRecord, Product, Subscription } from '../types';
+import { mesAtualISO } from './hoje';
 
 export interface MovementMonth {
   /** 'YYYY-MM' */
@@ -89,7 +90,7 @@ export const shiftMes = (key: string, n: number) => {
   return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, '0')}`;
 };
 
-const mesAtual = () => new Date().toISOString().slice(0, 7);
+const mesAtual = () => mesAtualISO();
 
 type PorMes = Map<string, Set<string>>;
 

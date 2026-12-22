@@ -178,16 +178,30 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
   const handleClientCreated = (c: Company) =>
     setCompanies(prev => (prev.some(x => x.id === c.id) ? prev : [...prev, c]));
 
-  // Pergunta se quer aplicar o mesmo produto às demais cobranças do cliente (local)
-  const applyProductToClient = async (companyId: string | undefined, productId: string | null) => {
+  /**
+   * Produto trocado numa cobrança: pergunta se vale também para as outras
+   * cobranças do cliente. A cobrança editada já está salva; "Só esta" não
+   * mexe em mais nada.
+   */
+  const [propagar, setPropagar] = useState<{ productId: string | null; nome: string; ids: string[]; cliente: string } | null>(null);
+  const applyProductToClient = (companyId: string | undefined, productId: string | null) => {
     if (!companyId) return;
     const targets = financeRecords.filter(r =>
       r.companyId === companyId && r.asaas_payment_id && (r.product_id || null) !== (productId || null));
     if (targets.length === 0) return;
-    const pname = products.find(p => p.id === productId)?.name || 'Sem produto';
-    if (!window.confirm(`Aplicar o produto "${pname}" às outras ${targets.length} cobrança(s) deste cliente?`)) return;
+    setPropagar({
+      productId,
+      nome: products.find(p => p.id === productId)?.name || 'Sem produto',
+      ids: targets.map(t => t.id),
+      cliente: companies.find(c => c.id === companyId)?.name || 'este cliente',
+    });
+  };
 
-    const ids = new Set(targets.map(t => t.id));
+  const aplicarAsOutras = async () => {
+    if (!propagar) return;
+    const { productId } = propagar;
+    setPropagar(null);
+    const ids = new Set(propagar.ids);
     setFinanceRecords(prev => prev.map(r => ids.has(r.id)
       ? { ...r, product_id: (productId || undefined) as any, split_revenue: undefined, product_manual: true }
       : r));
@@ -564,6 +578,33 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
 
       {dialogoExclusao}
 
+      {propagar && (
+        <div className="fixed inset-0 z-[300] bg-black/50 flex items-center justify-center p-4" onClick={() => setPropagar(null)}>
+          <div role="dialog" aria-modal="true" aria-label="Aplicar o produto às outras cobranças"
+            className="bg-white rounded-2xl w-full max-w-md overflow-hidden shadow-2xl" onClick={e => e.stopPropagation()}>
+            <div className="px-6 py-4 border-b border-gray-100">
+              <h3 className="font-semibold text-mirai-ink">Cobrança salva</h3>
+            </div>
+            <div className="px-6 py-4 text-sm text-mirai-ink2 space-y-2">
+              <p>
+                <b className="text-mirai-ink">{propagar.cliente}</b> tem mais {propagar.ids.length} cobrança(s) com outro produto.
+                Usar <b className="text-mirai-ink">{propagar.nome}</b> nelas também?
+              </p>
+            </div>
+            <div className="px-6 py-4 bg-gray-50 flex flex-wrap justify-end gap-2">
+              <button onClick={() => setPropagar(null)} autoFocus
+                className="px-4 py-2 rounded-xl text-sm font-semibold bg-white border border-gray-300 text-gray-800 hover:bg-gray-100">
+                Não, só esta cobrança
+              </button>
+              <button onClick={aplicarAsOutras}
+                className="px-4 py-2 rounded-xl text-sm font-semibold bg-mcsystem-500 text-white hover:bg-mcsystem-400">
+                Sim, aplicar às outras {propagar.ids.length}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {editCharge && (
         <ChargeEditModal
           charge={editCharge}
@@ -577,7 +618,7 @@ export const BillingModule: React.FC<BillingModuleProps> = ({
             // Rateio é específico da cobrança (depende do valor) — não replica.
             const hasSplit = (updated.split_revenue?.length || 0) > 0;
             if (original && !hasSplit && (original.product_id || null) !== newProduct) {
-              await applyProductToClient(original.companyId, newProduct);
+              applyProductToClient(original.companyId, newProduct);
             }
           }}
         />

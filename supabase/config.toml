@@ -18,3 +18,10 @@ verify_jwt = false
 
 [functions.alerts-generate]
 verify_jwt = false
+
+# Chamadas pelo app, com o login do usuário.
+[functions.kaivaa-repasses]
+verify_jwt = true
+
+[functions.uso-anthropic]
+verify_jwt = true

@@ -4,6 +4,7 @@
 // Idempotente: o id do alerta é determinístico (tipo + tenant + dia), então
 // rodar várias vezes no mesmo dia não duplica.
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { hojeSP, lerTudo } from '../_shared/banco.ts';
 
 const SYNC_SECRET = Deno.env.get('ASAAS_SYNC_SECRET') || '';
 
@@ -49,17 +50,18 @@ Deno.serve(async (req: Request) => {
       throw new Error('Não autorizado.');
     }
 
-    const today = new Date().toISOString().slice(0, 10);
-    const in3 = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+    // "Hoje" é o dia em São Paulo, não em UTC.
+    const today = hojeSP();
+    const in3 = hojeSP(new Date(Date.now() + 3 * 86400000));
 
-    // Busca apenas lançamentos em aberto (o volume relevante)
-    let q = admin.from('financial_records')
-      .select('id, tenant_id, description, amount, status, dueDate, companyId, needsValidation')
-      .neq('status', 'Pago');
-    if (onlyTenant) q = q.eq('tenant_id', onlyTenant);
-
-    const { data: records, error } = await q;
-    if (error) throw new Error('Erro ao ler lançamentos: ' + error.message);
+    // Só os lançamentos em aberto, e todos eles: a leitura é paginada. Antes
+    // vinha uma consulta só, e o banco cortava em 1.000 linhas sem avisar.
+    const records = await lerTudo(() => {
+      const q = admin.from('financial_records')
+        .select('id, tenant_id, description, amount, status, dueDate, companyId, needsValidation')
+        .neq('status', 'Pago');
+      return onlyTenant ? q.eq('tenant_id', onlyTenant) : q;
+    });
 
     // Agrupa por tenant
     const byTenant = new Map<string, any[]>();

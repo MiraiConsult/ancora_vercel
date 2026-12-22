@@ -2,6 +2,7 @@
 // Duas portas de entrada usam estas regras: o asaas-sync (importa a conta
 // inteira) e o asaas-webhook (importa a cobrança no momento em que ela é
 // criada). Ficam num lugar só para as duas nunca classificarem diferente.
+import { lerTudo } from './banco.ts';
 
 export const normalize = (s?: string) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
@@ -109,13 +110,13 @@ export async function carregarClassificacao(admin: any, tenantId: string): Promi
   // aparecer na descrição, ex: "Mensalidade - HelloGrowth"). Normaliza removendo
   // espaços/pontuação/acentos para casar "HelloGrowth" == "Hello Growth".
   // Casa pelo nome (normalizado) mais longo primeiro (mais específico).
-  const { data: products } = await admin.from('products').select('id, name').eq('tenant_id', tenantId);
+  const products = await lerTudo(() => admin.from('products').select('id, name').eq('tenant_id', tenantId));
 
   // Rubricas de receita: casa produto -> rubrica pelo nome normalizado.
   // Sem correspondência cai em OUTRAS RECEITAS, para o lançamento nunca ficar
   // fora do DRE.
-  const { data: coa } = await admin.from('chart_of_accounts')
-    .select('id, rubricName, classificationCode').eq('tenant_id', tenantId).eq('classificationCode', '1');
+  const coa = await lerTudo(() => admin.from('chart_of_accounts')
+    .select('id, rubricName, classificationCode').eq('tenant_id', tenantId).eq('classificationCode', '1'));
   const rubricByName = new Map<string, { id: string; name: string }>();
   let fallbackRubric: { id: string; name: string } | null = null;
   (coa || []).forEach((c: any) => {
@@ -139,8 +140,8 @@ export async function carregarClassificacao(admin: any, tenantId: string): Promi
 
   // Assinaturas que vendem mais de um produto: a cobrança herda o rateio (%).
   // Lido do banco (e não do Asaas), porque o rateio é uma definição nossa.
-  const { data: subSplits } = await admin.from('subscriptions')
-    .select('asaas_id, product_id, split_products, product_manual').eq('tenant_id', tenantId);
+  const subSplits = await lerTudo(() => admin.from('subscriptions')
+    .select('asaas_id, product_id, split_products, product_manual').eq('tenant_id', tenantId));
   const splitBySub = new Map<string, { product_id: string; pct: number }[]>();
   const manualSub = new Map<string, string | null>();
   (subSplits || []).forEach((s: any) => {
@@ -154,22 +155,23 @@ export async function carregarClassificacao(admin: any, tenantId: string): Promi
   // Cobranças cujo produto/rateio foi definido na mão. O sync repete o valor
   // que já está gravado, para não desfazer a classificação do usuário a cada
   // rodada (o upsert reescreve toda coluna presente no payload).
-  const { data: manualRows } = await admin.from('financial_records')
+  const manualRows = await lerTudo(() => admin.from('financial_records')
     .select('asaas_payment_id, product_id, split_revenue, rubricId, category')
-    .eq('tenant_id', tenantId).eq('product_manual', true).not('asaas_payment_id', 'is', null);
+    .eq('tenant_id', tenantId).eq('product_manual', true).not('asaas_payment_id', 'is', null));
   const manualByPayment = new Map<string, any>();
   (manualRows || []).forEach((r: any) => manualByPayment.set(r.asaas_payment_id, r));
 
   // Cobranças com data mudada na mão (pagamento que vale para outro mês): o
   // sync repete a data gravada, senão voltaria à do Asaas na rodada seguinte.
-  const { data: datasManuais } = await admin.from('financial_records')
+  const datasManuais = await lerTudo(() => admin.from('financial_records')
     .select('asaas_payment_id, dueDate, competenceDate')
-    .eq('tenant_id', tenantId).eq('data_manual', true).not('asaas_payment_id', 'is', null);
+    .eq('tenant_id', tenantId).eq('data_manual', true).not('asaas_payment_id', 'is', null));
   const dataManualByPayment = new Map<string, any>();
   (datasManuais || []).forEach((r: any) => dataManualByPayment.set(r.asaas_payment_id, r));
 
-  const { data: ignoradosRows } = await admin.from('asaas_ignored')
-    .select('asaas_id').eq('tenant_id', tenantId);
+  // asaas_ignored não tem coluna id: a ordem é pelo id do Asaas.
+  const ignoradosRows = await lerTudo(() => admin.from('asaas_ignored')
+    .select('asaas_id').eq('tenant_id', tenantId), 'asaas_id');
   const idsIgnorados = new Set<string>((ignoradosRows || []).map((r: any) => r.asaas_id));
 
   const { data: rubricaRepasse } = await admin.from('chart_of_accounts')

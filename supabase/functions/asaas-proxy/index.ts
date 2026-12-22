@@ -4,6 +4,7 @@
 // com o JWT do usuário. Só atende a empresa dona da conta Asaas (ASAAS_TENANT_ID);
 // os dados da empresa passam pelo RLS, e os pedidos de pagamento pela chave de serviço.
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { hojeSP, lerTudo } from '../_shared/banco.ts';
 
 const ASAAS_BASE_URL = Deno.env.get('ASAAS_BASE_URL') || 'https://api.asaas.com/v3';
 const ASAAS_API_KEY = Deno.env.get('ASAAS_API_KEY') || '';
@@ -16,22 +17,61 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
+/**
+ * O Asaas não respondeu a uma chamada que grava (criar transferência, pagar
+ * boleto...). Não dá para saber se ela foi feita lá: quem chama não pode
+ * tratar como "falhou" nem tentar de novo por conta própria.
+ */
+class SemResposta extends Error {}
+
+/** Quanto esperar o Asaas: leitura é rápida, gravação pode demorar mais. */
+const TEMPO_LEITURA_MS = 25_000;
+const TEMPO_GRAVACAO_MS = 60_000;
+
+/**
+ * Uma chamada ao Asaas, com tempo-limite (antes a tela ficava presa até a
+ * função morrer). Leitura tenta duas vezes; gravação nunca é repetida, para
+ * não criar duas cobranças ou dois pagamentos.
+ */
 async function asaas(path: string, method: string, body?: unknown) {
-  const res = await fetch(`${ASAAS_BASE_URL}${path}`, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      'access_token': ASAAS_API_KEY,
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const msg = data?.errors?.[0]?.description || `Erro Asaas (${res.status})`;
-    throw new Error(msg);
+  const leitura = method === 'GET';
+  let ultimo = '';
+  for (let tentativa = 1; tentativa <= (leitura ? 2 : 1); tentativa++) {
+    if (tentativa > 1) await new Promise((r) => setTimeout(r, 1500));
+    let res: Response;
+    try {
+      res = await fetch(`${ASAAS_BASE_URL}${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'access_token': ASAAS_API_KEY },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(leitura ? TEMPO_LEITURA_MS : TEMPO_GRAVACAO_MS),
+      });
+    } catch (e) {
+      ultimo = (e as Error)?.name === 'TimeoutError' ? 'sem resposta' : 'falha de conexão';
+      if (!leitura) throw new SemResposta(`O Asaas não respondeu (${ultimo}).`);
+      continue;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) return data;
+    const motivo = data?.errors?.[0]?.description;
+    if (motivo) throw new Error(motivo);
+    ultimo = `erro ${res.status}`;
+    // Erro do servidor do Asaas numa gravação: também não se sabe se gravou.
+    if (!leitura && res.status >= 500) throw new SemResposta(`O Asaas respondeu ${ultimo}.`);
+    if (!(leitura && (res.status === 429 || res.status >= 500))) break;
   }
-  return data;
+  throw new Error(
+    `O Asaas não respondeu (${ultimo}). Costuma ser instabilidade do Asaas (status.asaas.com); tente de novo em alguns minutos.`,
+  );
 }
+
+/** Pedidos de pagamento que ainda podem virar dinheiro saindo. */
+const PEDIDO_VIVO = ['PENDING_APPROVAL', 'AWAITING_APPROVAL'];
+
+const NAO_TENTE_DE_NOVO =
+  'O Asaas não respondeu ao pedido de pagamento, e pode ser que ele tenha saído. NÃO tente de novo agora: ' +
+  'o sistema dá a baixa sozinho quando o Asaas avisar. Se nada aparecer em 10 minutos, tente outra vez — ' +
+  'o sistema confere no Asaas antes de mandar um segundo pagamento.';
 
 const digits = (v: unknown) => String(v || '').replace(/\D/g, '');
 
@@ -210,13 +250,146 @@ Deno.serve(async (req: Request) => {
       .select('require_payment_approval').eq('id', ASAAS_TENANT_ID).maybeSingle();
     const requireApproval = !!orgCfg?.require_payment_approval;
     const isAdmin = profile?.role === 'admin';
+    const temModulo = (...modulos: string[]) =>
+      isAdmin || modulos.some((m) => profile?.permissions?.[m] === true);
     // Mesma regra da tela: paga quem é administrador ou tem o módulo financeiro.
-    const podePagar = isAdmin || profile?.permissions?.finance === true;
+    const podePagar = temModulo('finance');
+    // Cobranças, assinaturas e notas: quem tem o módulo de cobranças ou o financeiro.
+    const podeCobrar = temModulo('billing', 'finance');
 
     /** Lançamento de outra empresa nunca vira pagamento na conta Asaas desta. */
     const daEmpresa = (row: any) => !!row && row.tenant_id === ASAAS_TENANT_ID;
 
     const { action, ...params } = await req.json();
+
+    const ACOES_DE_COBRANCA = [
+      'create_charge', 'create_subscription', 'update_charge', 'delete_charge', 'update_subscription',
+      'cancel_subscription', 'delete_subscription', 'schedule_invoice', 'subscription_invoice_settings',
+    ];
+    if (ACOES_DE_COBRANCA.includes(action) && !podeCobrar) {
+      throw new Error('Você não tem permissão para mexer em cobranças.');
+    }
+
+    // A conta Asaas é dividida com outro negócio, e as cobranças dele ficam
+    // fora do sistema. Toda ação sobre uma cobrança ou assinatura confere
+    // antes que ela é de um registro desta empresa: sem isso, bastava mandar
+    // o id de qualquer cobrança da conta para alterá-la ou apagá-la.
+    async function lancamentoDaCobranca(recordId: unknown, paymentId: unknown) {
+      const { data: rec } = await supabase.from('financial_records')
+        .select('id, tenant_id, asaas_payment_id').eq('id', String(recordId || '')).maybeSingle();
+      if (!daEmpresa(rec)) throw new Error('Lançamento não encontrado.');
+      if (paymentId && paymentId !== rec.asaas_payment_id) {
+        throw new Error('Esta cobrança não é a deste lançamento.');
+      }
+      return rec;
+    }
+    async function linhaDaAssinatura(rowId: unknown, subscriptionId: unknown) {
+      const { data: sub } = await supabase.from('subscriptions')
+        .select('id, tenant_id, asaas_id').eq('id', String(rowId || '')).maybeSingle();
+      if (!daEmpresa(sub)) throw new Error('Assinatura não encontrada.');
+      if (subscriptionId && subscriptionId !== sub.asaas_id) {
+        throw new Error('Esta assinatura do Asaas não é a desta linha.');
+      }
+      return sub;
+    }
+    async function cobrancaDaEmpresa(paymentId: string) {
+      const { data: rec } = await supabase.from('financial_records')
+        .select('id, tenant_id').eq('asaas_payment_id', paymentId).maybeSingle();
+      if (!daEmpresa(rec)) throw new Error('Esta cobrança não está no sistema.');
+    }
+    async function assinaturaDaEmpresa(subscriptionId: string) {
+      const { data: sub } = await supabase.from('subscriptions')
+        .select('id, tenant_id').eq('asaas_id', subscriptionId).maybeSingle();
+      if (!daEmpresa(sub)) throw new Error('Esta assinatura não está no sistema.');
+    }
+
+    /** Procura no Asaas (até 1.000 itens) o item que `ehEste` reconhece. */
+    async function acharNoAsaas(path: string, ehEste: (item: any) => boolean) {
+      const sep = path.includes('?') ? '&' : '?';
+      for (let offset = 0; offset < 1000; offset += 100) {
+        const page = await asaas(`${path}${sep}limit=100&offset=${offset}`, 'GET');
+        const achado = (page?.data || []).find(ehEste);
+        if (achado) return achado;
+        if (!page?.hasMore) break;
+      }
+      return null;
+    }
+
+    /**
+     * Só um pedido vivo por lançamento (o banco também garante, com índice
+     * único). Chamado antes de registrar um pedido novo.
+     *
+     * Pedido parado sem o id do Asaas quer dizer que a função caiu ou o Asaas
+     * não respondeu: não se sabe se o dinheiro saiu. Antes de liberar outro
+     * pagamento, confere lá pela referência que foi mandada. Achou: amarra o
+     * id e barra. Não achou: o pedido antigo é encerrado e o novo segue.
+     */
+    async function conferirPedidoVivo(rec: any) {
+      const { data: vivos, error } = await admin.from('payment_intents').select('*')
+        .eq('tenant_id', ASAAS_TENANT_ID).eq('record_id', rec.id).in('status', PEDIDO_VIVO)
+        .order('created_at', { ascending: false });
+      if (error) throw new Error('Falha ao conferir os pedidos de pagamento: ' + error.message);
+
+      for (const pedido of vivos || []) {
+        if (pedido.status === 'PENDING_APPROVAL') {
+          throw new Error('Já existe um pedido deste pagamento aguardando aprovação.');
+        }
+        if (pedido.asaas_transfer_id) {
+          throw new Error('Este pagamento já foi enviado ao Asaas e está em andamento.');
+        }
+        const minutos = (Date.now() - Date.parse(pedido.created_at)) / 60000;
+        if (!(minutos >= 10)) {
+          throw new Error('Há um pedido deste pagamento em andamento. Aguarde alguns minutos antes de tentar de novo.');
+        }
+
+        const metodo = String(pedido.method || 'PIX_KEY').toUpperCase();
+        if (metodo === 'PIX_QR') {
+          // O copia-e-cola não leva referência: não há como procurar no Asaas.
+          if (minutos < 24 * 60) {
+            throw new Error(
+              'Não foi possível confirmar se o PIX copia-e-cola pedido antes saiu. Confira no extrato do Asaas; ' +
+              'o sistema libera uma nova tentativa 24 horas depois do pedido.',
+            );
+          }
+        } else if (metodo === 'BOLETO') {
+          const conta = await acharNoAsaas('/bill', (b) =>
+            b.externalReference === rec.id && !['FAILED', 'CANCELLED', 'REFUNDED'].includes(b.status));
+          if (conta) {
+            await admin.from('payment_intents')
+              .update({ status: 'APPROVED', asaas_transfer_id: conta.id, decided_at: new Date().toISOString() })
+              .eq('id', pedido.id);
+            await supabase.from('financial_records').update({ asaas_bill_id: conta.id }).eq('id', rec.id);
+            throw new Error('Este boleto já foi enviado ao Asaas no pedido anterior.');
+          }
+        } else {
+          // Um dia antes do pedido: a data dele é em UTC e a do Asaas, em Brasília.
+          const desde = new Date(Date.parse(pedido.created_at) - 86400000).toISOString().slice(0, 10);
+          const transferencia = await acharNoAsaas(`/transfers?dateCreated[ge]=${desde}`, (t) =>
+            t.externalReference === pedido.id);
+          if (transferencia) {
+            await admin.from('payment_intents')
+              .update({ asaas_transfer_id: transferencia.id }).eq('id', pedido.id);
+            await supabase.from('financial_records')
+              .update({ asaas_transfer_id: transferencia.id }).eq('id', rec.id);
+            throw new Error('Este pagamento já foi enviado ao Asaas no pedido anterior e está em andamento.');
+          }
+        }
+
+        await admin.from('payment_intents')
+          .update({
+            status: 'FAILED',
+            refuse_reason: 'Pedido expirou sem chegar ao Asaas.',
+            decided_at: new Date().toISOString(),
+          })
+          .eq('id', pedido.id).in('status', PEDIDO_VIVO);
+      }
+    }
+
+    /** Mensagem para a recusa do índice único (dois pedidos ao mesmo tempo). */
+    const erroDoPedido = (e: { code?: string; message?: string }, oQue: string) =>
+      e.code === '23505'
+        ? 'Já existe um pedido deste pagamento em andamento (outra aba ou outra pessoa acabou de pedir).'
+        : `Falha ao registrar ${oQue}: ${e.message}`;
 
     // Garante que o cliente exista como customer no Asaas (cria se necessário).
     async function ensureCustomer(clientId: string) {
@@ -252,8 +425,11 @@ Deno.serve(async (req: Request) => {
         }
 
         // Mesmo documento já cadastrado por aqui: não abre um segundo cliente.
-        const { data: existing } = await supabase.from('clients').select('id, name, cnpj');
-        const dup = (existing || []).find((c) => digits(c.cnpj) === cpfCnpj);
+        if (!temModulo('billing', 'finance', 'companies')) {
+          throw new Error('Você não tem permissão para cadastrar clientes.');
+        }
+        const existing = await lerTudo<any>(() => supabase.from('clients').select('id, name, cnpj'));
+        const dup = existing.find((c) => digits(c.cnpj) === cpfCnpj);
         if (dup) throw new Error(`Já existe um cliente com este CNPJ/CPF: ${dup.name}.`);
 
         // Se o documento já é customer no Asaas, vincula em vez de duplicar lá.
@@ -459,8 +635,10 @@ Deno.serve(async (req: Request) => {
           effectiveDate: params.effectiveDate,
           taxes: params.taxes,
         };
-        if (params.paymentId) payload.payment = params.paymentId;
-        else if (params.clientId) {
+        if (params.paymentId) {
+          await cobrancaDaEmpresa(String(params.paymentId));
+          payload.payment = params.paymentId;
+        } else if (params.clientId) {
           const { customerId } = await ensureCustomer(params.clientId);
           payload.customer = customerId;
         } else {
@@ -480,6 +658,7 @@ Deno.serve(async (req: Request) => {
         // assinatura gerar daqui pra frente.
         const subId = String(params.subscriptionId || '');
         if (!subId) throw new Error('Assinatura sem vínculo no Asaas.');
+        await assinaturaDaEmpresa(subId);
 
         if (params.remove) {
           await asaas(`/subscriptions/${subId}/invoiceSettings`, 'DELETE');
@@ -558,6 +737,7 @@ Deno.serve(async (req: Request) => {
         // pode derrubar as outras.
         const paymentId = String(params.paymentId || '');
         if (!paymentId) throw new Error('Cobrança sem vínculo no Asaas.');
+        await cobrancaDaEmpresa(paymentId);
 
         const payment = await asaas(`/payments/${paymentId}`, 'GET');
         const optional = async (path: string) => {
@@ -587,6 +767,7 @@ Deno.serve(async (req: Request) => {
 
       case 'update_charge': {
         // params: paymentId, recordId, value?, dueDate?, description?, billingType?, productId?
+        await lancamentoDaCobranca(params.recordId, params.paymentId);
         const asaasPayload: Record<string, unknown> = {};
         if (params.value != null) asaasPayload.value = Number(params.value);
         if (params.dueDate) asaasPayload.dueDate = params.dueDate;
@@ -618,6 +799,7 @@ Deno.serve(async (req: Request) => {
       }
 
       case 'delete_charge': {
+        await lancamentoDaCobranca(params.recordId, params.paymentId);
         if (params.paymentId) await asaas(`/payments/${params.paymentId}`, 'DELETE');
         const { error } = await supabase.from('financial_records').delete().eq('id', params.recordId);
         if (error) throw new Error('Cobrança removida no Asaas, mas falhou ao remover o lançamento: ' + error.message);
@@ -627,6 +809,7 @@ Deno.serve(async (req: Request) => {
 
       case 'update_subscription': {
         // params: subscriptionId, rowId, value?, nextDueDate?, cycle?, description?, billingType?, productId?, endDate?, maxPayments?
+        await linhaDaAssinatura(params.rowId, params.subscriptionId);
         const asaasPayload: Record<string, unknown> = {};
         if (params.value != null) asaasPayload.value = Number(params.value);
         if (params.nextDueDate) asaasPayload.nextDueDate = params.nextDueDate;
@@ -770,6 +953,8 @@ Deno.serve(async (req: Request) => {
           };
         }
 
+        await conferirPedidoVivo(rec);
+
         // Pedido de pagamento só é gravado com a chave de serviço: é ele que
         // libera o saque na validação, então o usuário não pode escrever nele.
         const { error: intErr } = await admin.from('payment_intents').insert({
@@ -789,7 +974,7 @@ Deno.serve(async (req: Request) => {
           // Com aprovacao ligada o dinheiro nao sai agora: o pedido espera aval.
           status: requireApproval ? 'PENDING_APPROVAL' : 'AWAITING_APPROVAL',
         });
-        if (intErr) throw new Error('Falha ao registrar a intenção de pagamento: ' + intErr.message);
+        if (intErr) throw new Error(erroDoPedido(intErr, 'o pedido de pagamento'));
 
         if (requireApproval) {
           result = { pendingApproval: true, intentId };
@@ -803,6 +988,9 @@ Deno.serve(async (req: Request) => {
             ? await asaas('/pix/qrCodes/pay', 'POST', payload)
             : await asaas('/transfers', 'POST', payload);
         } catch (e) {
+          // Sem resposta: pode ter saído. O pedido fica vivo, segurando uma
+          // segunda tentativa, até o Asaas avisar ou a próxima tentativa conferir.
+          if (e instanceof SemResposta) throw new Error(NAO_TENTE_DE_NOVO);
           // Sem transferência criada a intenção não pode ficar viva: ela é o que
           // autoriza um saque na validação.
           await admin.from('payment_intents')
@@ -850,33 +1038,53 @@ Deno.serve(async (req: Request) => {
         if (params.value) payload.value = Number(params.value);
         if (params.dueDate) payload.dueDate = params.dueDate;
 
+        await conferirPedidoVivo(rec);
+
+        // O boleto também passa a ter pedido registrado, com ou sem aprovação
+        // ligada: é ele (e o índice único) que segura um segundo pagamento da
+        // mesma conta quando dois pedidos chegam juntos.
+        const intentId = `pi_${crypto.randomUUID()}`;
+        const { error: intErr } = await admin.from('payment_intents').insert({
+          id: intentId,
+          tenant_id: ASAAS_TENANT_ID,
+          record_id: rec.id,
+          value: Math.abs(Number(rec.amount) || 0),
+          method: 'BOLETO',
+          destination: { line, value: params.value || null, dueDate: params.dueDate || null },
+          description: rec.description || null,
+          record_description: rec.description || null,
+          schedule_date: params.scheduleDate || null,
+          requested_by: user.id,
+          status: requireApproval ? 'PENDING_APPROVAL' : 'AWAITING_APPROVAL',
+        });
+        if (intErr) throw new Error(erroDoPedido(intErr, 'o pedido de pagamento'));
+
         if (requireApproval) {
-          const intentId = `pi_${crypto.randomUUID()}`;
-          const { error: intErr } = await admin.from('payment_intents').insert({
-            id: intentId,
-            tenant_id: ASAAS_TENANT_ID,
-            record_id: rec.id,
-            value: Math.abs(Number(rec.amount) || 0),
-            method: 'BOLETO',
-            destination: { line, value: params.value || null, dueDate: params.dueDate || null },
-            description: rec.description || null,
-            record_description: rec.description || null,
-            schedule_date: params.scheduleDate || null,
-            requested_by: user.id,
-            status: 'PENDING_APPROVAL',
-          });
-          if (intErr) throw new Error('Falha ao registrar o pedido de pagamento: ' + intErr.message);
           result = { pendingApproval: true, intentId };
           break;
         }
 
-        const bill = await asaas('/bill', 'POST', payload);
+        let bill: any;
+        try {
+          bill = await asaas('/bill', 'POST', payload);
+        } catch (e) {
+          if (e instanceof SemResposta) throw new Error(NAO_TENTE_DE_NOVO);
+          await admin.from('payment_intents')
+            .update({ status: 'FAILED', refuse_reason: String((e as Error)?.message || e), decided_at: new Date().toISOString() })
+            .eq('id', intentId);
+          throw e;
+        }
+
+        // Boleto não passa pela validação de saque: enviado, o pedido está resolvido.
+        await admin.from('payment_intents')
+          .update({ status: 'APPROVED', asaas_transfer_id: bill.id, decided_at: new Date().toISOString() })
+          .eq('id', intentId);
 
         const { error: upErr } = await supabase.from('financial_records')
           .update({ asaas_bill_id: bill.id }).eq('id', rec.id);
         if (upErr) throw new Error('Conta enviada ao Asaas, mas falhou ao vincular ao lançamento: ' + upErr.message);
 
-        result = { bill };
+        result = { bill, intentId };
         break;
       }
 
@@ -911,12 +1119,20 @@ Deno.serve(async (req: Request) => {
           method, intent.destination || {}, value, description, intent.schedule_date, intent.id,
         );
 
+        // Fica com o pedido antes de chamar o Asaas, na mesma condição em que
+        // foi lido: se dois administradores aprovarem juntos, só um passa.
+        const { data: meu } = await admin.from('payment_intents')
+          .update({ status: 'AWAITING_APPROVAL', approved_by: user.id })
+          .eq('id', intent.id).eq('status', 'PENDING_APPROVAL').select('id');
+        if (!meu?.length) throw new Error('Este pedido acabou de ser processado por outra pessoa.');
+
         let feito: any;
         try {
           feito = method === 'BOLETO' ? await asaas('/bill', 'POST', payload)
             : method === 'PIX_QR' ? await asaas('/pix/qrCodes/pay', 'POST', payload)
               : await asaas('/transfers', 'POST', payload);
         } catch (e) {
+          if (e instanceof SemResposta) throw new Error(NAO_TENTE_DE_NOVO);
           await admin.from('payment_intents')
             .update({ status: 'FAILED', refuse_reason: String((e as Error)?.message || e), decided_at: new Date().toISOString(), approved_by: user.id })
             .eq('id', intent.id);
@@ -962,7 +1178,8 @@ Deno.serve(async (req: Request) => {
         // Cancelar no Asaas é remover a assinatura (para de gerar cobrança).
         // Aqui ela fica, como INACTIVE, para o histórico e a lista de
         // encerradas; o asaas-sync não apaga as INACTIVE.
-        const hoje = new Date().toISOString().slice(0, 10);
+        await linhaDaAssinatura(params.rowId, params.subscriptionId);
+        const hoje = hojeSP();
         if (params.subscriptionId) await asaas(`/subscriptions/${params.subscriptionId}`, 'DELETE');
         const { error } = await supabase.from('subscriptions')
           .update({ status: 'INACTIVE', end_date: hoje }).eq('id', params.rowId);
@@ -972,6 +1189,7 @@ Deno.serve(async (req: Request) => {
       }
 
       case 'delete_subscription': {
+        await linhaDaAssinatura(params.rowId, params.subscriptionId);
         if (params.subscriptionId) await asaas(`/subscriptions/${params.subscriptionId}`, 'DELETE');
         const { error } = await supabase.from('subscriptions').delete().eq('id', params.rowId);
         if (error) throw new Error('Assinatura removida no Asaas, mas falhou ao remover: ' + error.message);

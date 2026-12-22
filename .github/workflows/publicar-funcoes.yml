@@ -66,7 +66,7 @@ jobs:
             done
             # Código compartilhado: publica quem o importa.
             if echo "$mudou" | grep -q "^supabase/functions/_shared/"; then
-              for f in asaas-webhook asaas-sync; do
+              for f in asaas-proxy asaas-webhook asaas-sync alerts-generate uso-anthropic; do
                 case " $alvo " in *" $f "*) ;; *) alvo="$alvo $f" ;; esac
               done
             fi

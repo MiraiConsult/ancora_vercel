@@ -11,6 +11,7 @@ import {
 import {
   CATEGORIA_DEVOLUCAO, RUBRICA_REPASSE_CREDOR, credoresDosRepasses, devolucoesDoExtrato, ehRepasseAoCredor,
 } from '../_shared/pagamentos.ts';
+import { lerTudo } from '../_shared/banco.ts';
 
 const ASAAS_BASE_URL = Deno.env.get('ASAAS_BASE_URL') || 'https://api.asaas.com/v3';
 const ASAAS_API_KEY = Deno.env.get('ASAAS_API_KEY') || '';
@@ -153,37 +154,44 @@ async function processarExtrato(
   asaasBankId: string,
   extrato: any[],
   ehCobranca: (t: any) => boolean,
-  counts: { extrato_novos: number; extrato_ligados: number; extrato_devolucoes: number; extrato_repasses: number },
+  counts: {
+    extrato_novos: number; extrato_ligados: number; extrato_devolucoes: number; extrato_repasses: number;
+    extrato_recusados: number;
+  },
 ) {
   if (!extrato.length) return;
 
-  const { data: ligadosRows } = await admin.from('financial_records')
-    .select('asaas_transaction_id').eq('tenant_id', tenantId).not('asaas_transaction_id', 'is', null);
-  const ligados = new Set((ligadosRows || []).map((r: any) => r.asaas_transaction_id));
+  // Todas as leituras daqui são paginadas (lerTudo): o banco corta em 1.000
+  // linhas sem avisar, e com a lista de "já importadas" pela metade o sync
+  // trataria linha antiga como nova.
+  const ligadosRows = await lerTudo(() => admin.from('financial_records')
+    .select('asaas_transaction_id').eq('tenant_id', tenantId).not('asaas_transaction_id', 'is', null));
+  const ligados = new Set(ligadosRows.map((r: any) => r.asaas_transaction_id));
 
   // Linhas que já entraram e ainda esperam classificação. Se o lançamento que
   // elas pagam foi criado depois (comum: o PIX sai e a despesa é lançada em
   // seguida), elas são ligadas nesta rodada, em vez de esperar para sempre.
-  const { data: esperandoRows } = await admin.from('financial_records')
+  const esperandoRows = await lerTudo(() => admin.from('financial_records')
     .select('*').eq('tenant_id', tenantId).like('id', 'fx%')
     .eq('needsValidation', true).eq('non_operating', false).is('rubricId', null)
-    .not('asaas_transaction_id', 'is', null);
-  const esperando = new Map((esperandoRows || []).map((r: any) => [r.asaas_transaction_id, r]));
+    .not('asaas_transaction_id', 'is', null));
+  const esperando = new Map(esperandoRows.map((r: any) => [r.asaas_transaction_id, r]));
 
-  const { data: conhecidos } = await admin.from('financial_records')
+  const conhecidos = await lerTudo(() => admin.from('financial_records')
     .select('asaas_transfer_id, asaas_bill_id').eq('tenant_id', tenantId)
-    .or('asaas_transfer_id.not.is.null,asaas_bill_id.not.is.null');
-  const transferencias = new Set((conhecidos || []).map((r: any) => r.asaas_transfer_id).filter(Boolean));
-  const contasPagas = new Set((conhecidos || []).map((r: any) => r.asaas_bill_id).filter(Boolean));
+    .or('asaas_transfer_id.not.is.null,asaas_bill_id.not.is.null'));
+  const transferencias = new Set(conhecidos.map((r: any) => r.asaas_transfer_id).filter(Boolean));
+  const contasPagas = new Set(conhecidos.map((r: any) => r.asaas_bill_id).filter(Boolean));
 
-  const { data: manuais } = await admin.from('financial_records')
+  const manuais = await lerTudo(() => admin.from('financial_records')
     .select('id, amount, dueDate, status, paymentDate, bankId').eq('tenant_id', tenantId)
     .is('asaas_payment_id', null).is('asaas_bill_id', null).is('asaas_transfer_id', null)
-    .is('asaas_transaction_id', null).gte('dueDate', EXTRATO_DESDE);
+    .is('asaas_transaction_id', null).gte('dueDate', EXTRATO_DESDE));
   const usados = new Set<string>();
 
+  // Com a empresa no filtro: o id da rubrica se repete entre empresas.
   const { data: rubricaTaxa } = await admin.from('chart_of_accounts')
-    .select('id, rubricName').eq('id', 'coa_tarifas_asaas').maybeSingle();
+    .select('id, rubricName').eq('id', 'coa_tarifas_asaas').eq('tenant_id', tenantId).maybeSingle();
 
   // Repasse ao credor dos acordos: o PIX para quem já recebeu repasse entra
   // classificado. Os credores saem dos repasses já classificados.
@@ -191,28 +199,28 @@ async function processarExtrato(
     .select('id, rubricName').eq('id', RUBRICA_REPASSE_CREDOR).eq('tenant_id', tenantId).maybeSingle();
   let credores = new Set<string>();
   if (rubricaRepasse) {
-    const { data: repassesRows } = await admin.from('financial_records')
-      .select('description').eq('tenant_id', tenantId).eq('rubricId', rubricaRepasse.id).lt('amount', 0);
-    credores = credoresDosRepasses((repassesRows || []).map((r: any) => r.description));
+    const repassesRows = await lerTudo(() => admin.from('financial_records')
+      .select('description').eq('tenant_id', tenantId).eq('rubricId', rubricaRepasse.id).lt('amount', 0));
+    credores = credoresDosRepasses(repassesRows.map((r: any) => r.description));
   }
 
   // Transferências que o sistema pediu e o Asaas não entregou. O id fica
   // no pedido (payment_intents) mesmo depois de sair do lançamento.
-  const { data: falhasRows } = await admin.from('payment_intents')
+  const falhasRows = await lerTudo(() => admin.from('payment_intents')
     .select('asaas_transfer_id').eq('tenant_id', tenantId)
-    .in('status', ['FAILED', 'REFUSED']).not('asaas_transfer_id', 'is', null);
+    .in('status', ['FAILED', 'REFUSED']).not('asaas_transfer_id', 'is', null));
   const devolucoes = devolucoesDoExtrato(
-    extrato, new Set((falhasRows || []).map((r: any) => r.asaas_transfer_id)),
+    extrato, new Set(falhasRows.map((r: any) => r.asaas_transfer_id)),
   );
 
   // Ligação desfeita na tela não volta: o mesmo par linha + lançamento fica
   // de fora das próximas rodadas.
-  const { data: desfeitasRows } = await admin.from('conciliacoes')
-    .select('transaction_id, record_id').eq('tenant_id', tenantId).not('desfeita_em', 'is', null);
-  const desfeitas = new Set((desfeitasRows || []).map((c: any) => `${c.transaction_id}|${c.record_id}`));
+  const desfeitasRows = await lerTudo(() => admin.from('conciliacoes')
+    .select('transaction_id, record_id').eq('tenant_id', tenantId).not('desfeita_em', 'is', null));
+  const desfeitas = new Set(desfeitasRows.map((c: any) => `${c.transaction_id}|${c.record_id}`));
 
   /** Lançamento de mesmo valor, até 5 dias da data, ainda solto. */
-  const acharCandidato = (txId: string, valor: number, data: string) => (manuais || [])
+  const acharCandidato = (txId: string, valor: number, data: string) => manuais
     .filter((m: any) => !usados.has(m.id) && !desfeitas.has(`${txId}|${m.id}`)
       && Math.abs((Number(m.amount) || 0) - valor) < 0.005
       && m.dueDate && Math.abs(diasEntre(m.dueDate, data)) <= 5)
@@ -299,9 +307,41 @@ async function processarExtrato(
     // Só insere: reescrever apagaria a classificação feita na tela.
     const { error } = await admin.from('financial_records')
       .upsert(novos, { onConflict: 'id', ignoreDuplicates: true });
-    if (error) console.warn('extrato:', error.message);
-    else counts.extrato_novos += novos.length;
+    if (!error) {
+      counts.extrato_novos += novos.length;
+    } else {
+      // O lote inteiro é recusado quando uma linha só tem problema. Aí entram
+      // uma a uma, para a linha ruim não segurar as outras fora do sistema.
+      console.warn('extrato (lote):', error.message);
+      for (const linha of novos) {
+        const { error: e1 } = await admin.from('financial_records')
+          .upsert(linha, { onConflict: 'id', ignoreDuplicates: true });
+        if (e1) {
+          counts.extrato_recusados++;
+          console.warn(`extrato ${linha.id}:`, e1.message);
+        } else {
+          counts.extrato_novos++;
+        }
+      }
+    }
   }
+}
+
+/**
+ * Registra a rodada em sync_situacao. É por ali que a tela e o vigia
+ * (vigiar_sync) sabem se o sync está funcionando: o agendador só dispara a
+ * chamada, não confere a resposta.
+ */
+async function registrarRodada(
+  admin: any, tenantId: string, modo: string, ok: boolean, inicio: number,
+  erro?: string | null, contagens?: unknown,
+) {
+  if (!tenantId) return;
+  const { error } = await admin.rpc('registrar_sync', {
+    p_tenant: tenantId, p_modo: modo, p_ok: ok, p_erro: erro ?? null,
+    p_duracao_ms: Date.now() - inicio, p_contagens: contagens ?? null,
+  });
+  if (error) console.warn('registrar_sync:', error.message);
 }
 
 /** Dias de extrato que o modo rápido relê a cada rodada. */
@@ -310,16 +350,19 @@ const JANELA_RAPIDA_DIAS = 7;
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
+  const comecou = Date.now();
+  const admin = createClient(
+    Deno.env.get('SUPABASE_URL')!,
+    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
+  );
+  // Fora do try: o registro da rodada precisa deles também quando ela falha.
+  let tenantId = '';
+  let modo = 'completo';
+
   try {
     if (!ASAAS_API_KEY) throw new Error('ASAAS_API_KEY não configurada.');
 
-    const admin = createClient(
-      Deno.env.get('SUPABASE_URL')!,
-      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
-    );
-
     // ---- Autorização + resolução do tenant ----
-    let tenantId = '';
     const syncSecret = req.headers.get('x-sync-secret');
     const authHeader = req.headers.get('Authorization');
 
@@ -350,7 +393,7 @@ Deno.serve(async (req: Request) => {
     const counts = {
       customers_new: 0, customers_linked: 0, payments: 0, subscriptions: 0, bills: 0,
       payments_removed: 0, subscriptions_removed: 0, baixas_duplicadas: 0,
-      extrato_novos: 0, extrato_ligados: 0, extrato_devolucoes: 0, extrato_repasses: 0,
+      extrato_novos: 0, extrato_ligados: 0, extrato_devolucoes: 0, extrato_repasses: 0, extrato_recusados: 0,
       asaas_balance: null as number | null,
     };
 
@@ -361,6 +404,7 @@ Deno.serve(async (req: Request) => {
     // recebimento de cobrança chega na hora pelo webhook.
     const corpo = await req.json().catch(() => ({}));
     if (corpo?.modo === 'extrato') {
+      modo = 'extrato';
       const { data: bancosRapido } = await admin.from('banks').select('id, name').eq('tenant_id', tenantId);
       const bancoAsaas: string | null = (bancosRapido || []).find((b: any) => normalize(b.name) === 'asaas')?.id || null;
       if (!bancoAsaas) throw new Error('Conta Asaas não cadastrada: rode a sincronização completa primeiro.');
@@ -386,6 +430,7 @@ Deno.serve(async (req: Request) => {
         console.warn('saldo asaas:', String((e as Error)?.message || e));
       }
 
+      await registrarRodada(admin, tenantId, modo, true, comecou, null, counts);
       return new Response(JSON.stringify({ success: true, modo: 'extrato', desde, ...counts }), {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
@@ -394,11 +439,13 @@ Deno.serve(async (req: Request) => {
     // ---- 1) Customers ----
     const asaasCustomers = await asaasList('/customers');
 
-    const { data: clients } = await admin
-      .from('clients').select('id, cnpj, asaas_customer_id').eq('tenant_id', tenantId);
+    // Paginado: com a lista de clientes cortada, o sync criaria de novo (com
+    // outro id) clientes que já existem.
+    const clients = await lerTudo(() => admin
+      .from('clients').select('id, cnpj, asaas_customer_id').eq('tenant_id', tenantId));
     const byAsaas = new Map<string, any>();
     const byCnpj = new Map<string, any>();
-    for (const c of clients || []) {
+    for (const c of clients) {
       if (c.asaas_customer_id) byAsaas.set(c.asaas_customer_id, c);
       if (c.cnpj) byCnpj.set(digits(c.cnpj), c);
     }
@@ -508,11 +555,11 @@ Deno.serve(async (req: Request) => {
     // listagem vazia não apaga nada — pode ser falha, não conta zerada.
     if (allPayments.length) {
       const vivos = new Set(allPayments.map((p: any) => p.id));
-      const { data: locais } = await admin.from('financial_records')
+      const locais = await lerTudo(() => admin.from('financial_records')
         .select('id, asaas_payment_id')
         .eq('tenant_id', tenantId).eq('type', 'Receita').neq('status', 'Pago')
-        .not('asaas_payment_id', 'is', null);
-      const orfas = (locais || []).filter((r: any) => !vivos.has(r.asaas_payment_id)).map((r: any) => r.id);
+        .not('asaas_payment_id', 'is', null));
+      const orfas = locais.filter((r: any) => !vivos.has(r.asaas_payment_id)).map((r: any) => r.id);
       await deleteIn(admin, 'financial_records', orfas);
       counts.payments_removed = orfas.length;
     }
@@ -557,9 +604,9 @@ Deno.serve(async (req: Request) => {
     // A cancelada pelo sistema (INACTIVE) fica, como histórico.
     if (allSubs.length) {
       const vivas = new Set(allSubs.map((s: any) => s.id));
-      const { data: locais } = await admin.from('subscriptions')
-        .select('id, asaas_id, status').eq('tenant_id', tenantId).not('asaas_id', 'is', null);
-      const orfas = (locais || [])
+      const locais = await lerTudo(() => admin.from('subscriptions')
+        .select('id, asaas_id, status').eq('tenant_id', tenantId).not('asaas_id', 'is', null));
+      const orfas = locais
         .filter((s: any) => !vivas.has(s.asaas_id) && String(s.status || '').toUpperCase() !== 'INACTIVE')
         .map((s: any) => s.id);
       await deleteIn(admin, 'subscriptions', orfas);
@@ -602,10 +649,10 @@ Deno.serve(async (req: Request) => {
     if (billRows.length) {
       // Só insere o que ainda não existe: reescrever apagaria a rubrica que o
       // usuário já tiver classificado na tela de Validação.
-      const { data: known } = await admin.from('financial_records')
+      const known = await lerTudo(() => admin.from('financial_records')
         .select('asaas_bill_id, status, paymentDate')
-        .eq('tenant_id', tenantId).not('asaas_bill_id', 'is', null);
-      const byId = new Map((known || []).map((r: any) => [r.asaas_bill_id, r]));
+        .eq('tenant_id', tenantId).not('asaas_bill_id', 'is', null));
+      const byId = new Map(known.map((r: any) => [r.asaas_bill_id, r]));
 
       const toInsert = billRows.filter((r: any) => !byId.has(r.asaas_bill_id));
       if (toInsert.length) {
@@ -692,10 +739,12 @@ Deno.serve(async (req: Request) => {
       }
     }
 
+    await registrarRodada(admin, tenantId, modo, true, comecou, null, counts);
     return new Response(JSON.stringify({ success: true, ...counts }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
   } catch (e) {
+    await registrarRodada(admin, tenantId, modo, false, comecou, String((e as Error)?.message || e));
     return new Response(JSON.stringify({ success: false, error: String((e as Error)?.message || e) }), {
       status: 400,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },

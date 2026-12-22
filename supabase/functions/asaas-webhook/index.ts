@@ -8,6 +8,7 @@ import {
   carregarClassificacao, clienteIgnorado, descricaoIgnorada, normalize,
 } from '../_shared/cobrancaAsaas.ts';
 import { casarPedidoPixQr, soData } from '../_shared/pagamentos.ts';
+import { hojeSP, lerTudo } from '../_shared/banco.ts';
 
 const WEBHOOK_TOKEN = Deno.env.get('ASAAS_WEBHOOK_TOKEN') || '';
 // Conta Asaas única — as contas pagas não trazem tenant, então vêm daqui.
@@ -17,6 +18,10 @@ const ASAAS_API_KEY = Deno.env.get('ASAAS_API_KEY') || '';
 
 // Eventos de cobrança que não devem fazer nascer um lançamento.
 const SEM_IMPORTAR = ['PAYMENT_DELETED', 'PAYMENT_REFUNDED', 'PAYMENT_PARTIALLY_REFUNDED'];
+
+// "O cliente abriu o boleto": não muda nada no sistema e era um em cada sete
+// eventos guardados. Não é registrado nem processado.
+const SO_VISUALIZACAO = ['PAYMENT_CHECKOUT_VIEWED', 'PAYMENT_BANK_SLIP_VIEWED'];
 
 /**
  * Cobrança que ainda não existe no sistema entra aqui, na hora em que o Asaas
@@ -56,10 +61,10 @@ async function importarCobranca(admin: any, p: any) {
       if (ac?.id) {
         if (clienteIgnorado(ac.name)) return;
         const doc = String(ac.cpfCnpj || '').replace(/\D/g, '');
-        const { data: clientes } = doc
-          ? await admin.from('clients').select('id, cnpj, asaas_customer_id').eq('tenant_id', tenantId)
-          : { data: [] };
-        const peloDoc = (clientes || []).find((c: any) => String(c.cnpj || '').replace(/\D/g, '') === doc);
+        const clientes = doc
+          ? await lerTudo(() => admin.from('clients').select('id, cnpj, asaas_customer_id').eq('tenant_id', tenantId))
+          : [];
+        const peloDoc = clientes.find((c: any) => String(c.cnpj || '').replace(/\D/g, '') === doc);
         if (peloDoc) {
           if (!peloDoc.asaas_customer_id) {
             await admin.from('clients').update({ asaas_customer_id: ac.id }).eq('id', peloDoc.id);
@@ -107,19 +112,40 @@ Deno.serve(async (req: Request) => {
     const event: string | undefined = body?.event;
     const payment = body?.payment;
 
+    if (SO_VISUALIZACAO.includes(event || '')) {
+      return new Response(JSON.stringify({ received: true }), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
     const admin = createClient(
       Deno.env.get('SUPABASE_URL')!,
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
     );
 
-    // Auditoria / idempotência
-    await admin.from('asaas_webhook_events').insert({
+    // Auditoria: o evento é guardado antes de qualquer coisa.
+    const { data: registro } = await admin.from('asaas_webhook_events').insert({
       event,
       payment_id: payment?.id ?? null,
       // Evento de assinatura traz o objeto em body.subscription, não no payment.
       subscription_id: payment?.subscription ?? body?.subscription?.id ?? null,
       payload: body,
-    });
+    }).select('id').maybeSingle();
+
+    // O supabase-js não lança exceção quando o banco recusa uma gravação: ele
+    // devolve { error }. Cada gravação passa por aqui, e o que falhar fica no
+    // log e deixa o evento marcado como não processado (processed = false).
+    // A resposta ao Asaas continua 200: erro seguido faz o Asaas pausar a fila
+    // inteira, e o sync de hora em hora repõe o que este evento não gravou.
+    const falhas: string[] = [];
+    const gravar = async (oQue: string, operacao: PromiseLike<{ error: { message?: string } | null }>) => {
+      try {
+        const { error } = await operacao;
+        if (error) falhas.push(`${oQue}: ${error.message || 'erro'}`);
+      } catch (e) {
+        falhas.push(`${oQue}: ${String((e as Error)?.message || e)}`);
+      }
+    };
 
     if (payment?.id) {
       if (!SEM_IMPORTAR.includes(event || '')) {
@@ -144,7 +170,7 @@ Deno.serve(async (req: Request) => {
             // o dinheiro cai na conta. Sem isso a baixa entrava com a data do
             // pagamento e o sync da hora seguinte a trocava pela de crédito.
             paymentDate: payment.creditDate || payment.estimatedCreditDate
-              || payment.paymentDate || payment.confirmedDate || new Date().toISOString().slice(0, 10),
+              || payment.paymentDate || payment.confirmedDate || hojeSP(),
           };
           break;
         case 'PAYMENT_OVERDUE':
@@ -161,10 +187,11 @@ Deno.serve(async (req: Request) => {
         // Cobrança apagada no Asaas não existe mais: o lançamento some junto.
         // Antes ela voltava para "Pendente" e ficava inflando o faturamento e a
         // inadimplência para sempre. Se for restaurada, o sync traz de volta.
-        await admin.from('financial_records').delete()
-          .eq('asaas_payment_id', payment.id).neq('status', 'Pago');
+        await gravar('apagar cobrança', admin.from('financial_records').delete()
+          .eq('asaas_payment_id', payment.id).neq('status', 'Pago'));
       } else if (update) {
-        await admin.from('financial_records').update(update).eq('asaas_payment_id', payment.id);
+        await gravar('status da cobrança',
+          admin.from('financial_records').update(update).eq('asaas_payment_id', payment.id));
       }
     }
 
@@ -173,9 +200,10 @@ Deno.serve(async (req: Request) => {
     const subscription = body?.subscription;
     if (subscription?.id) {
       if (event === 'SUBSCRIPTION_DELETED' || subscription.deleted) {
-        await admin.from('subscriptions').delete().eq('asaas_id', subscription.id);
+        await gravar('apagar assinatura', admin.from('subscriptions').delete().eq('asaas_id', subscription.id));
       } else if (event === 'SUBSCRIPTION_INACTIVATED' && subscription.status) {
-        await admin.from('subscriptions').update({ status: subscription.status }).eq('asaas_id', subscription.id);
+        await gravar('status da assinatura',
+          admin.from('subscriptions').update({ status: subscription.status }).eq('asaas_id', subscription.id));
       }
     }
 
@@ -204,10 +232,25 @@ Deno.serve(async (req: Request) => {
           .order('created_at', { ascending: false }).limit(50);
         intent = casarPedidoPixQr(abertos || [], transfer, Date.now(), event === 'TRANSFER_CREATED');
         if (intent) {
-          await admin.from('payment_intents').update({ asaas_transfer_id: transfer.id }).eq('id', intent.id);
+          await gravar('id da transferência no pedido',
+            admin.from('payment_intents').update({ asaas_transfer_id: transfer.id }).eq('id', intent.id));
           if (intent.record_id) {
-            await admin.from('financial_records').update({ asaas_transfer_id: transfer.id }).eq('id', intent.record_id);
+            await gravar('id da transferência no lançamento',
+              admin.from('financial_records').update({ asaas_transfer_id: transfer.id }).eq('id', intent.record_id));
           }
+        }
+      }
+
+      // Pedido achado pela referência mas ainda sem o id do Asaas: a resposta
+      // da criação não chegou (o Asaas demorou ou a função caiu). Amarra agora,
+      // para o extrato reconhecer este pagamento e a tela saber que ele saiu.
+      if (intent && !intent.asaas_transfer_id) {
+        await gravar('id da transferência no pedido',
+          admin.from('payment_intents').update({ asaas_transfer_id: transfer.id }).eq('id', intent.id));
+        if (intent.record_id) {
+          await gravar('id da transferência no lançamento',
+            admin.from('financial_records').update({ asaas_transfer_id: transfer.id })
+              .eq('id', intent.record_id).is('asaas_transfer_id', null));
         }
       }
 
@@ -216,25 +259,25 @@ Deno.serve(async (req: Request) => {
         const dead = ['TRANSFER_FAILED', 'TRANSFER_CANCELLED', 'TRANSFER_BLOCKED'].includes(event || '');
 
         if (done || dead) {
-          await admin.from('payment_intents').update({
+          await gravar('desfecho do pedido', admin.from('payment_intents').update({
             status: done ? 'DONE' : 'FAILED',
             refuse_reason: dead ? (transfer.failReason || event) : null,
             decided_at: new Date().toISOString(),
-          }).eq('id', intent.id);
+          }).eq('id', intent.id));
         }
 
         if (intent.record_id) {
           if (done) {
-            await admin.from('financial_records').update({
+            await gravar('baixa do pagamento', admin.from('financial_records').update({
               status: 'Pago',
               // Só a data: o Asaas manda "2026-12-07 09:04:44".
-              paymentDate: soData(transfer.effectiveDate) || new Date().toISOString().slice(0, 10),
-            }).eq('id', intent.record_id);
+              paymentDate: soData(transfer.effectiveDate) || hojeSP(),
+            }).eq('id', intent.record_id));
           } else if (dead) {
             // Dinheiro não saiu: volta a conta para a fila de pagamento.
-            await admin.from('financial_records').update({
-              status: 'Pendente', asaas_transfer_id: null,
-            }).eq('id', intent.record_id);
+            await gravar('pagamento que não saiu', admin.from('financial_records').update({
+              status: 'Pendente', paymentDate: null, asaas_transfer_id: null,
+            }).eq('id', intent.record_id));
           }
         }
       }
@@ -253,23 +296,27 @@ Deno.serve(async (req: Request) => {
         // some; o lançamento feito no sistema (pago por aqui, ou conciliado
         // com a conta) fica, de volta à fila de pagamento. Antes ele era
         // apagado junto, e a despesa sumia do sistema.
-        await admin.from('financial_records').delete()
-          .eq('asaas_bill_id', bill.id).like('id', 'fb%');
-        await admin.from('financial_records')
+        await gravar('apagar conta que não foi paga', admin.from('financial_records').delete()
+          .eq('asaas_bill_id', bill.id).like('id', 'fb%'));
+        await gravar('conta de volta à fila', admin.from('financial_records')
           .update({ status: 'Pendente', paymentDate: null, asaas_bill_id: null })
-          .eq('asaas_bill_id', bill.id);
+          .eq('asaas_bill_id', bill.id));
+        // O pedido deste boleto deixa de valer: a conta pode ser paga de novo.
+        await gravar('pedido do boleto', admin.from('payment_intents')
+          .update({ status: 'FAILED', refuse_reason: `Boleto ${bill.status}`, decided_at: new Date().toISOString() })
+          .eq('asaas_transfer_id', bill.id).eq('method', 'BOLETO').in('status', ['AWAITING_APPROVAL', 'APPROVED']));
       } else {
         const { data: existing } = await admin.from('financial_records')
           .select('id').eq('asaas_bill_id', bill.id).maybeSingle();
 
         if (existing) {
           // Já classificado pelo usuário: só acompanha status e baixa.
-          await admin.from('financial_records')
+          await gravar('status da conta', admin.from('financial_records')
             .update({ status, paymentDate: bill.paymentDate || null })
-            .eq('asaas_bill_id', bill.id);
+            .eq('asaas_bill_id', bill.id));
         } else {
           const who = bill.beneficiaryName || bill.companyName || 'Conta paga pelo Asaas';
-          await admin.from('financial_records').insert({
+          await gravar('conta paga pelo Asaas', admin.from('financial_records').insert({
             id: `fb${bill.id}`,
             tenant_id: ASAAS_TENANT_ID,
             description: bill.description ? `${who} — ${bill.description}` : who,
@@ -282,10 +329,14 @@ Deno.serve(async (req: Request) => {
             category: 'A CLASSIFICAR',
             needsValidation: true,
             asaas_bill_id: bill.id,
-          });
+          }));
         }
       }
-      await admin.from('asaas_webhook_events').update({ processed: true }).eq('payload->>id', body?.id);
+    }
+
+    if (falhas.length) console.error(`webhook ${event}: ${falhas.join(' | ')}`);
+    if (registro?.id) {
+      await admin.from('asaas_webhook_events').update({ processed: falhas.length === 0 }).eq('id', registro.id);
     }
 
     return new Response(JSON.stringify({ received: true }), {

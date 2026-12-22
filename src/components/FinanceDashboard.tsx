@@ -11,7 +11,8 @@ import { CashEvolutionByBank } from './finance/CashEvolutionByBank';
 import { DateRangeFilter, presetRange, inRange, type DateRange } from './DateRangeFilter';
 import { dataDoLancamento } from '../lib/dataLancamento';
 import { RUBRICA_ENTRADA, RUBRICA_SAIDA, itensMensageriaDRE } from '../lib/mensageria';
-import { paraDRE, RUBRICA_REPASSE_CREDOR } from '../lib/acordoDRE';
+import { paraDRE } from '../lib/acordoDRE';
+import { centrosDoPlano, chaveClassificacao, classificacoesDoPlano, montarDRE } from '../lib/dre';
 import { abateDespesa, rubricasDeDespesa } from '../lib/abateDespesa';
 import { PayRecordModal } from './PayRecordModal';
 import { isProjected, projectSubscriptions, shiftMonthKey } from '../lib/subscriptionProjection';
@@ -373,34 +374,8 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({
    * outras em silêncio: o seletor de nova rubrica só oferecia "1 - RECEITA" e
    * "3 - CUSTO VARIÁVEL", e o DRE juntava as quatro num bloco só.
    */
-  const classificationKey = (code: string, name: string) => `${code}|${name}`;
-  const uniqueClassifications = useMemo(() => {
-      const map = new Map<string, { code: string; name: string }>();
-      chartOfAccounts.forEach(c => {
-          const k = classificationKey(c.classificationCode, c.classificationName);
-          if (!map.has(k)) map.set(k, { code: c.classificationCode, name: c.classificationName });
-      });
-      return Array.from(map.entries())
-        .map(([key, v]) => ({ key, code: v.code, name: v.name }))
-        .sort((a, b) => a.code.localeCompare(b.code, 'en', { numeric: true }) || a.name.localeCompare(b.name, 'pt-BR'));
-  }, [chartOfAccounts]);
-
-  const uniqueCenters = useMemo(() => {
-      const map = new Map<string, { name: string, classificationCode: string, classificationName: string }>();
-      chartOfAccounts.forEach(c => {
-          if (!map.has(c.centerCode)) {
-              map.set(c.centerCode, { name: c.centerName, classificationCode: c.classificationCode, classificationName: c.classificationName });
-          }
-      });
-      return Array.from(map.entries())
-        .map(([code, d]) => ({
-          code, name: d.name,
-          classificationCode: d.classificationCode,
-          classificationName: d.classificationName,
-          classificationKey: classificationKey(d.classificationCode, d.classificationName),
-        }))
-        .sort((a, b) => a.code.localeCompare(b.code, 'en', { numeric: true }));
-  }, [chartOfAccounts]);
+  const uniqueClassifications = useMemo(() => classificacoesDoPlano(chartOfAccounts), [chartOfAccounts]);
+  const uniqueCenters = useMemo(() => centrosDoPlano(chartOfAccounts), [chartOfAccounts]);
 
   // Extract available years from records
   const availableYears = useMemo(() => {
@@ -1021,7 +996,7 @@ const newRecords: FinancialRecord[] = [];
     setCoaFormData({ classificationName: rubric.classificationName, classificationCode: rubric.classificationCode, centerCode: rubric.centerCode, rubricName: rubric.rubricName });
     // Sem isso a Classificação abria vazia e o Grupo ficava desabilitado ao
     // editar — o formulário não mostrava onde a rubrica já estava.
-    setSelectedClassificationForCascading(classificationKey(rubric.classificationCode, rubric.classificationName));
+    setSelectedClassificationForCascading(chaveClassificacao(rubric.classificationCode, rubric.classificationName));
     setIsCOAModalOpen(true);
     setCoaFormType('rubric');
   };
@@ -1882,7 +1857,7 @@ const newRecords: FinancialRecord[] = [];
           return;
       }
       const consumoNoPeriodo = new Set(itensMensageria.filter(i => dateKeys.includes(i.mes)).map(i => i.record.id));
-      const recordsToDisplay = paraDRE([...validRecords, ...projectedRecords], idsAcordo).filter(r => {
+      const recordsToDisplay = paraDRE([...validRecords, ...projectedRecords].filter(r => !r.non_operating), idsAcordo).filter(r => {
           const rDate = dataDoLancamento(r);
           const noPeriodo = !!rDate && dateKeys.some(k => rDate.startsWith(k));
           if (!noPeriodo && !consumoNoPeriodo.has(r.id)) return false;
@@ -2174,157 +2149,17 @@ const newRecords: FinancialRecord[] = [];
       };
   }, [validRecords, dashboardPrimaryPeriod, dashboardComparePeriod, isDashboardCompareEnabled, revenueTypes, companies]);
 
-  const buildHierarchy = () => {
-      const primaryKeys = primaryPeriod.months.map(m => `${primaryPeriod.year}-${String(m).padStart(2, '0')}`);
-      const compareKeys = isCompareEnabled ? comparePeriod.months.map(m => `${comparePeriod.year}-${String(m).padStart(2, '0')}`) : [];
-      /**
-       * As renovações previstas entram sempre: sem a receita das assinaturas, os
-       * meses à frente do último lote do Asaas pareciam uma queda de faturamento
-       * que não existe.
-       */
-      const baseRecords = paraDRE([...validRecords, ...projectedRecords], idsAcordo);
-      const hierarchy: any[] = []; const netResult: Record<string, number> = {}; const prevNetResult: Record<string, number> = {};
-      
-      /**
-       * Quanto deste lançamento pertence às rubricas do nó. Com rateio, só a
-       * fatia de cada rubrica conta — sem isso o valor cheio entraria na
-       * rubrica principal e o DRE mostraria o dobro do que existe.
-       */
-      const amountForRubrics = (r: FinancialRecord, rubricIds: string[]): number => {
-        if (r.split_rubrics?.length) {
-          return r.split_rubrics
-            .filter(sp => rubricIds.includes(sp.rubric_id || ''))
-            .reduce((acc, sp) => acc + (Number(sp.amount) || 0), 0);
-        }
-        return rubricIds.includes(r.rubricId || '') ? r.amount : 0;
-      };
-      const touchesRubrics = (r: FinancialRecord, rubricIds: string[]): boolean =>
-        r.split_rubrics?.length
-          ? r.split_rubrics.some(sp => rubricIds.includes(sp.rubric_id || ''))
-          : rubricIds.includes(r.rubricId || '');
-
-      const calculateValueForNode = (rubricIds: string[], keys: string[], isExpense: boolean) => { 
-        const vals: Record<string, number> = {}; 
-        keys.forEach(key => { 
-            vals[key] = baseRecords
-              .filter(r => touchesRubrics(r, rubricIds) && dataDoLancamento(r).startsWith(key))
-              .reduce((acc, r) => acc + amountForRubrics(r, rubricIds), 0);
-        }); 
-        return vals; 
-      };
-
-      const valoresMensageria = (keys: string[]) => {
-        const vals: Record<string, number> = {};
-        keys.forEach(key => { vals[key] = itensMensageria.filter(i => i.mes === key).reduce((acc, i) => acc + i.valor, 0); });
-        return vals;
-      };
-      
-      /**
-       * Por qual dimensão a receita abre.
-       *
-       * Produto é o cadastro novo, mas quem entrou antes dele classifica a
-       * receita por Tipo de Receita — na Clínica Huk são as clínicas/dentistas
-       * (Clínica Daniel, Clínica Camila...). Agrupar sempre por produto jogava
-       * essas empresas inteiras numa linha "Sem produto". Sem nenhum dos dois,
-       * a receita abre pelo plano de contas, igual à despesa.
-       */
-      const revenueDim: 'PRODUCT' | 'REVENUE_TYPE' | 'COA' =
-        products.some(p => p.active) ? 'PRODUCT'
-        : revenueTypes.length > 0 ? 'REVENUE_TYPE'
-        : 'COA';
-
-      /** Os "produtos" da linha de receita, conforme a dimensão em uso. */
-      const revenueBuckets: { id: string | null, name: string }[] =
-        revenueDim === 'PRODUCT'
-          ? [...products.filter(p => p.active).map(p => ({ id: p.id as string | null, name: p.name })),
-             { id: null, name: 'Sem produto' }]
-          : [...revenueTypes.map(rt => ({ id: rt.id as string | null, name: rt.name })),
-             { id: null, name: 'Sem tipo de receita' }];
-
-      /** Quanto do lançamento pertence ao balde, respeitando o rateio. */
-      const revenueShare = (record: FinancialRecord, bucketId: string | null): number => {
-        const splits = record.split_revenue;
-        if (splits && splits.length > 0) {
-          // O rateio antigo grava revenue_type_id; o novo, product_id.
-          return splits
-            .filter(sp => ((revenueDim === 'PRODUCT' ? sp.product_id : sp.revenue_type_id) ?? null) === bucketId)
-            .reduce((sum, sp) => sum + sp.amount, 0);
-        }
-        const own = revenueDim === 'PRODUCT' ? (record.product_id ?? null) : (record.revenueTypeId ?? null);
-        return own === bucketId ? record.amount : 0;
-      };
-
-      const calculateValueForRevenueType = (productId: string | null, keys: string[]) => {
-          const vals: Record<string, number> = {};
-          keys.forEach(key => {
-              let totalForMonth = 0;
-
-              const monthRecords = baseRecords.filter(r => {
-                  if (r.amount <= 0 || abateDespesa(r, rubricasDespesa)) return false; // Só receita: o resto abate a despesa
-                  return dataDoLancamento(r).startsWith(key);
-              });
-
-              monthRecords.forEach(record => { totalForMonth += revenueShare(record, productId); });
-
-              vals[key] = totalForMonth;
-          });
-          return vals;
-      };
-
-      // Uma linha por classificação real (código + nome). Agrupar só pelo
-      // código fundia CUSTO FIXO, CUSTO VARIÁVEL, INVESTIMENTOS e
-      // NÃO-OPERACIONAIS num bloco único, com o nome do primeiro deles.
-      let classifications = uniqueClassifications.map(c => ({ ...c }));
-      if (!classifications.some(c => c.code === '1')) {
-        classifications = [{ key: '1|RECEITA OPERACIONAL', code: '1', name: 'RECEITA OPERACIONAL' }, ...classifications];
-      }
-      classifications.forEach(cls => {
-          const clsCode = cls.code;
-          const clsName = cls.name || `GRUPO ${clsCode}`;
-          // `code` continua sendo o código real — é o que diz se a linha é
-          // despesa. A chave composta vai à parte, para React e drill-down.
-          const clsNode: any = { code: clsCode, key: cls.key, name: clsName, type: 'CLASSIFICATION', values: {}, prevValues: {}, children: [] };
-          const isExpense = clsCode !== '1';
-          
-          if (clsCode === '1' && revenueDim !== 'COA') { // Receita por Produto ou Tipo de Receita
-              revenueBuckets.forEach(pb => {
-                  const rtNode = { code: pb.id || 'SEM_PRODUTO', name: pb.name, type: 'RUBRIC', values: calculateValueForRevenueType(pb.id, primaryKeys), prevValues: calculateValueForRevenueType(pb.id, compareKeys) };
-                  clsNode.children.push(rtNode);
-              });
-          } else { // Despesas — e receitas de quem não usa produto — pelo plano de contas
-              const centers = uniqueCenters.filter(c => c.classificationKey === cls.key).map(c => c.code).sort();
-              centers.forEach(centerCode => { 
-                  const centerName = chartOfAccounts.find(c => c.centerCode === centerCode)?.centerName || 'Geral'; 
-                  const centerNode: any = { code: centerCode, name: centerName, type: 'CENTER', values: {}, prevValues: {}, children: [] };
-                  const rubrics = chartOfAccounts.filter(c => c.centerCode === centerCode).sort((a,b) => a.rubricCode.localeCompare(b.rubricCode, undefined, { numeric: true }));
-                  rubrics.forEach(rubric => { 
-                      // A entrada de mensageria some como linha: ela já está
-                      // descontada na de saída, que mostra só o gasto da Mirai.
-                      if (rubric.id === RUBRICA_ENTRADA) return;
-                      // Repasse ao credor também some: o acordo já entra só com os 20% da Mirai.
-                      if (rubric.id === RUBRICA_REPASSE_CREDOR) return;
-                      if (rubric.id === RUBRICA_SAIDA) {
-                          centerNode.children.push({ code: rubric.rubricCode, name: 'MENSAGERIA E ADS', type: 'RUBRIC', mensageria: true,
-                            values: valoresMensageria(primaryKeys), prevValues: valoresMensageria(compareKeys) });
-                          return;
-                      }
-                      const rubricNode = { code: rubric.rubricCode, name: rubric.rubricName, type: 'RUBRIC', values: calculateValueForNode([rubric.id], primaryKeys, isExpense), prevValues: calculateValueForNode([rubric.id], compareKeys, isExpense) }; 
-                      centerNode.children.push(rubricNode);
-                  });
-                  primaryKeys.forEach(k => { centerNode.values[k] = centerNode.children.reduce((acc, child) => acc + (child.values[k] || 0), 0); });
-                  compareKeys.forEach(k => { centerNode.prevValues[k] = centerNode.children.reduce((acc, child) => acc + (child.prevValues[k] || 0), 0); });
-                  clsNode.children.push(centerNode);
-              });
-          }
-
-          primaryKeys.forEach(k => { clsNode.values[k] = clsNode.children.reduce((acc, child) => acc + (child.values[k] || 0), 0); });
-          compareKeys.forEach(k => { clsNode.prevValues[k] = clsNode.children.reduce((acc, child) => acc + (child.prevValues[k] || 0), 0); });
-          hierarchy.push(clsNode);
-      });
-      primaryKeys.forEach(k => { netResult[k] = hierarchy.reduce((acc, cls) => acc + (cls.values[k] || 0), 0); });
-      compareKeys.forEach(k => { prevNetResult[k] = hierarchy.reduce((acc, cls) => acc + (cls.prevValues[k] || 0), 0); });
-      return { hierarchy, primaryKeys, compareKeys, netResult, prevNetResult };
-  };
+  /**
+   * As renovações previstas entram sempre: sem a receita das assinaturas, os
+   * meses à frente do último lote do Asaas pareciam uma queda de faturamento
+   * que não existe. A conta é a de lib/dre, a mesma do Fechamento do mês.
+   */
+  const buildHierarchy = () => montarDRE({
+      records: [...validRecords, ...projectedRecords],
+      chartOfAccounts, products, revenueTypes, itensMensageria,
+      primaryKeys: primaryPeriod.months.map(m => `${primaryPeriod.year}-${String(m).padStart(2, '0')}`),
+      compareKeys: isCompareEnabled ? comparePeriod.months.map(m => `${comparePeriod.year}-${String(m).padStart(2, '0')}`) : [],
+  });
 
   const handleGenerateInsight = async () => { setLoadingInsight(true); const result = await generateFinancialInsight(validRecords); setInsight(result); setLoadingInsight(false); };
 

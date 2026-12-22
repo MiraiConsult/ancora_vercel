@@ -4,7 +4,7 @@ import React from 'react';
 import {
   UserCog, LogOut, Database, ChevronsLeft, Zap, X,
   LayoutDashboard, ArrowRightLeft, FileText, Tags, Boxes,
-  FileBarChart,
+  FileBarChart, ClipboardCheck,
 } from 'lucide-react';
 import { User } from '../types';
 import { isAsaasEnabled } from '../config';
@@ -50,6 +50,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentPage, onNavigate, curre
         { id: 'reports', label: 'Relatórios', icon: FileBarChart, perm: 'finance' },
         { id: 'systems', label: 'Sistemas', icon: Boxes, perm: 'finance' },
         { id: 'dre', label: 'DRE Gerencial', icon: FileText, perm: 'finance' },
+        { id: 'fechamento', label: 'Fechamento do mês', icon: ClipboardCheck, perm: 'finance' },
       ],
     },
     {

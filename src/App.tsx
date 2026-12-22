@@ -37,6 +37,7 @@ const PAGE_TITLES: Record<string, string> = {
   reports: 'Relatórios',
   systems: 'Sistemas',
   dre: 'DRE Gerencial',
+  fechamento: 'Fechamento do mês',
   'cash-evolution': 'Evolução do Caixa',
   companies: 'Clientes',
   products: 'Produtos',
@@ -51,6 +52,7 @@ import { LandingPage } from './components/LandingPage';
 import { SettingsModule } from './components/SettingsModule';
 import { ReportsModule } from './components/ReportsModule';
 import { SystemsReport } from './components/SystemsReport';
+import { FechamentoMensal } from './components/FechamentoMensal';
 import { ListsModule } from './components/ListsModule';
 import { DataExportModule } from './components/DataExportModule';
 import { TenantSelector } from './components/TenantSelector';
@@ -616,6 +618,14 @@ const handleAddUser = async (newUser: User) => {
         return hasPermission('finance') ? (
           <SystemsReport records={financeRecords} subscriptions={subscriptions} products={products}
             companies={companies} chartOfAccounts={chartOfAccounts} />
+        ) : <AccessDenied />;
+
+      case 'fechamento':
+        return hasPermission('finance') ? (
+          <FechamentoMensal records={financeRecords} banks={banks} chartOfAccounts={chartOfAccounts}
+            products={products} revenueTypes={revenueTypes} subscriptions={subscriptions} companies={companies}
+            tenantId={(user.is_super_admin && impersonatedTenantId) ? impersonatedTenantId : user.tenant_id}
+            empresa={impersonatedTenantName || currentTenant?.name} />
         ) : <AccessDenied />;
 
       case 'companies':
